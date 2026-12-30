@@ -34,8 +34,9 @@ import win32gui
 import win32process
 
 from PyQt6.QtCore import (
-    QByteArray, QEvent, QObject, QPoint, QPropertyAnimation, QRectF, QSize,
-    Qt, QThread, QTimer, QUrl, pyqtProperty, pyqtSignal,
+    QByteArray, QEasingCurve, QEvent, QObject, QParallelAnimationGroup, QPoint,
+    QPropertyAnimation, QRectF, QSize, Qt, QThread, QTimer, QUrl,
+    pyqtProperty, pyqtSignal,
 )
 from PyQt6.QtGui import (
     QColor, QCursor, QDesktopServices, QGuiApplication, QIcon, QPainter,
@@ -43,8 +44,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
-    QApplication, QColorDialog, QDialog, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QSlider,
+    QApplication, QCheckBox, QColorDialog, QDialog, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QSlider,
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
@@ -78,6 +79,7 @@ DEFAULT_SETTINGS = {
     "bg_color": "#202020",
     "bg_opacity": 92,
     "accent": "#FF3B5C",
+    "locked": True,
     "ym_token": "",
 }
 LIMITS = {
@@ -94,7 +96,11 @@ MARQUEE_GAP = 30
 CARD_WIDTH = 320
 CARD_TEXT_WIDTH = CARD_WIDTH - 14 * 2 - 96 - 12
 CARD_GAP = 8
+CARD_SLIDE_OFFSET = 18
+CARD_ANIM_MS = 180
+COVER_FADE_MS = 200
 TICKS_PER_SECOND = 10_000_000
+APP_VERSION = "1.2.0"
 
 TOKEN_HELP_URL = "https://github.com/MarshalX/yandex-music-api/discussions/513"
 
@@ -141,6 +147,10 @@ def normalize_settings(raw):
         color = QColor(str(raw.get(name, data[name])))
         if color.isValid():
             data[name] = color.name()
+    locked = raw.get("locked", data["locked"])
+    if isinstance(locked, str):
+        locked = locked.strip().lower() in ("1", "true", "yes", "on")
+    data["locked"] = bool(locked)
     data["ym_token"] = clean_token(raw.get("ym_token", ""))
     return data
 
@@ -342,6 +352,28 @@ def monitor_rect(hwnd):
     return tuple(win32api.GetMonitorInfo(monitor)["Monitor"])
 
 
+def taskbar_rect():
+    """Прямоугольник панели задач Windows (Shell_TrayWnd)."""
+    try:
+        hwnd = win32gui.FindWindow("Shell_TrayWnd", None)
+        if hwnd and win32gui.IsWindowVisible(hwnd):
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            if right > left and bottom - top > 8:
+                return left, top, right, bottom
+    except Exception:
+        pass
+    return None
+
+
+def taskbar_center_y(height):
+    """Y-координата для вертикального центрирования виджета на панели задач."""
+    rect = taskbar_rect()
+    if rect is None:
+        return None
+    _, top, _, bottom = rect
+    return top + (bottom - top - height) // 2
+
+
 def is_fullscreen_over(widget_hwnd):
     """True, если активное окно занимает весь монитор, где стоит виджет."""
     try:
@@ -374,7 +406,11 @@ class MediaWorker(QThread):
     def __init__(self):
         super().__init__()
         self._loop = None
+        self._wake = None
+        self._manager = None
         self._session = None
+        self._event_session = None
+        self._playback_token = None
         self._stopped = threading.Event()
         self._last_state = object()
         self._thumb = None
@@ -394,30 +430,79 @@ class MediaWorker(QThread):
 
     async def _main(self):
         self._loop = asyncio.get_running_loop()
+        self._wake = asyncio.Event()
         manager = None
-        while not self._stopped.is_set():
-            try:
-                if manager is None:
-                    manager = await MediaManager.request_async()
-                await self._poll(manager)
-            except Exception:
-                manager = None
-                self._emit_none()
-            await asyncio.sleep(0.5)
-        self._loop = None
+        try:
+            while not self._stopped.is_set():
+                try:
+                    if manager is None:
+                        manager = await MediaManager.request_async()
+                        self._manager = manager
+                    await self._poll(manager)
+                except Exception:
+                    manager = None
+                    self._manager = None
+                    self._unsubscribe_session()
+                    self._emit_none()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=0.2)
+                except asyncio.TimeoutError:
+                    pass
+                self._wake.clear()
+        finally:
+            self._unsubscribe_session()
+            self._manager = None
+            self._loop = None
 
     def _emit_none(self):
+        self._unsubscribe_session()
         self._session = None
         if self._last_state is not None:
             self._last_state = None
             self.track_changed.emit(None)
         self.timeline_changed.emit(0.0, 0.0)
 
+    def _on_playback_info_changed(self, *args):
+        loop = self._loop
+        wake = self._wake
+        if loop is None or wake is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(wake.set)
+        except RuntimeError:
+            pass
+
+    def _unsubscribe_session(self):
+        session = self._event_session
+        token = self._playback_token
+        self._event_session = None
+        self._playback_token = None
+        if session is not None and token is not None:
+            try:
+                session.remove_playback_info_changed(token)
+            except Exception:
+                pass
+
+    def _subscribe_session(self, session):
+        if session is self._event_session:
+            return
+        self._unsubscribe_session()
+        if session is None:
+            return
+        try:
+            token = session.add_playback_info_changed(self._on_playback_info_changed)
+            self._event_session = session
+            self._playback_token = token
+        except Exception:
+            self._event_session = None
+            self._playback_token = None
+
     async def _poll(self, manager):
         session = manager.get_current_session()
         if session is None:
             self._emit_none()
             return
+        self._subscribe_session(session)
 
         props = await session.try_get_media_properties_async()
         info = session.get_playback_info()
@@ -429,7 +514,7 @@ class MediaWorker(QThread):
 
         if not isinstance(previous, tuple) or previous[:2] != (title, artist):
             self._thumb = None
-            self._thumb_retries = 6  # обложка часто приходит позже названия
+            self._thumb_retries = 15  # обложка часто приходит позже названия (опрос 200 мс)
 
         thumb_updated = False
         if self._thumb_retries > 0:
@@ -497,6 +582,12 @@ class MediaWorker(QThread):
                     stream.close()
                 except Exception:
                     pass
+
+    def current_playing(self):
+        state = self._last_state
+        if isinstance(state, tuple) and len(state) >= 3:
+            return bool(state[2])
+        return None
 
     # ---- команды из GUI-потока ----
     def _call(self, method, *args):
@@ -759,12 +850,71 @@ class MarqueeLabel(QWidget):
         painter.end()
 
 
-class CoverLabel(QLabel):
+class CrossfadeCover(QWidget):
+    """Обложка с плавным crossfade при смене трека."""
+
+    def __init__(self, size):
+        super().__init__()
+        self.setFixedSize(size, size)
+        self._old = None
+        self._new = None
+        self._fade = 1.0
+        self._animation = QPropertyAnimation(self, b"fade", self)
+        self._animation.setDuration(COVER_FADE_MS)
+        self._animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._animation.finished.connect(self._finish_fade)
+
+    def get_fade(self):
+        return self._fade
+
+    def set_fade(self, value):
+        self._fade = float(value)
+        self.update()
+
+    fade = pyqtProperty(float, get_fade, set_fade)
+
+    def _finish_fade(self):
+        if self._new is not None:
+            self._old = self._new
+            self._new = None
+        self._fade = 1.0
+        self.update()
+
+    def set_pixmap(self, pixmap, animate=True):
+        self._animation.stop()
+        if self._new is not None:
+            self._old = self._new
+            self._new = None
+        if not animate or self._old is None:
+            self._old = pixmap
+            self._fade = 1.0
+            self.update()
+            return
+        self._new = pixmap
+        self._fade = 0.0
+        self.update()
+        self._animation.setStartValue(0.0)
+        self._animation.setEndValue(1.0)
+        self._animation.start()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if self._old is not None:
+            painter.setOpacity(1.0)
+            painter.drawPixmap(0, 0, self.width(), self.height(), self._old)
+        if self._new is not None:
+            painter.setOpacity(max(0.0, min(1.0, self._fade)))
+            painter.drawPixmap(0, 0, self.width(), self.height(), self._new)
+        painter.end()
+
+
+class CoverLabel(CrossfadeCover):
     clicked = pyqtSignal()
 
     def __init__(self):
-        super().__init__()
-        self.setFixedSize(30, 30)
+        super().__init__(30)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def mousePressEvent(self, event):
@@ -776,48 +926,89 @@ class CoverLabel(QLabel):
             self.clicked.emit()
 
 
-class HeartButton(QPushButton):
-    LIKE_COLOR = "#FF3B5C"
-    IDLE_COLOR = "#FFFFFF"
-    IDLE_OPACITY = 0.7
+class AnimatedButton(QPushButton):
+    """Кнопка с плавной подсветкой при наведении и сжатием/отскоком при клике."""
 
-    def __init__(self):
+    def __init__(self, size=28, icon_size=16):
         super().__init__()
-        self.setFixedSize(28, 28)
+        self.setFixedSize(size, size)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._liked = False
+        self._icon_size = icon_size
+        self._pixmap = None
+        self._hover = 0.0
         self._scale = 1.0
-        self._filled = svg_pixmap(ICONS["heart"], self.LIKE_COLOR)
-        self._outline = svg_pixmap(
-            ICONS["heart"], self.IDLE_COLOR,
-            opacity=self.IDLE_OPACITY, outline=True,
-        )
-        self._animation = QPropertyAnimation(self, b"iconScale", self)
-        self._animation.setDuration(380)
-        self._animation.setKeyValueAt(0.0, 1.0)
-        self._animation.setKeyValueAt(0.4, 1.45)
-        self._animation.setKeyValueAt(1.0, 1.0)
+        self._hover_color = QColor("#FFFFFF")
+        self._hover_anim = QPropertyAnimation(self, b"hover", self)
+        self._hover_anim.setDuration(150)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._scale_anim = QPropertyAnimation(self, b"scale", self)
+        self._scale_anim.setDuration(220)
+        self._scale_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._scale_anim.setKeyValueAt(0.0, 1.0)
+        self._scale_anim.setKeyValueAt(0.32, 0.84)
+        self._scale_anim.setKeyValueAt(1.0, 1.0)
+
+    def get_hover(self):
+        return self._hover
+
+    def set_hover(self, value):
+        self._hover = float(value)
+        self.update()
+
+    hover = pyqtProperty(float, get_hover, set_hover)
 
     def get_scale(self):
         return self._scale
 
     def set_scale(self, value):
-        self._scale = value
+        self._scale = float(value)
         self.update()
 
-    iconScale = pyqtProperty(float, get_scale, set_scale)
+    scale = pyqtProperty(float, get_scale, set_scale)
 
-    def is_liked(self):
-        return self._liked
-
-    def set_liked(self, liked):
-        self._liked = liked
+    def set_icon_pixmap(self, pixmap):
+        self._pixmap = pixmap
         self.update()
 
-    def bounce(self):
-        self._animation.stop()
-        self._animation.start()
+    def set_hover_color(self, color):
+        self._hover_color = QColor(color)
+        self.update()
+
+    def _current_pixmap(self):
+        return self._pixmap
+
+    def _current_hover_color(self):
+        return self._hover_color
+
+    def _hover_strength(self):
+        return 0.18
+
+    def _icon_scale(self):
+        return self._scale
+
+    def _animate_hover(self, target):
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover)
+        self._hover_anim.setEndValue(float(target))
+        self._hover_anim.start()
+
+    def enterEvent(self, event):
+        self._animate_hover(1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._animate_hover(0.0)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._scale_anim.stop()
+            self._scale_anim.setKeyValueAt(0.0, self._scale)
+            self._scale_anim.setKeyValueAt(0.32, 0.84)
+            self._scale_anim.setKeyValueAt(1.0, 1.0)
+            self._scale_anim.start()
+        super().mousePressEvent(event)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -825,18 +1016,80 @@ class HeartButton(QPushButton):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         if not self.isEnabled():
             painter.setOpacity(0.35)
-        elif self.underMouse():
-            hover = QColor(self.LIKE_COLOR if self._liked else self.IDLE_COLOR)
-            hover.setAlpha(48 if self._liked else 36)
+        elif self._hover > 0.001:
+            hover = QColor(self._current_hover_color())
+            hover.setAlphaF(max(0.0, min(1.0, self._hover * self._hover_strength())))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(hover)
             painter.drawRoundedRect(QRectF(self.rect()), 5, 5)
-        size = round(16 * self._scale)
-        painter.drawPixmap(
-            (self.width() - size) // 2, (self.height() - size) // 2, size, size,
-            self._filled if self._liked else self._outline,
-        )
+        pixmap = self._current_pixmap()
+        if pixmap is not None:
+            size = max(1, round(self._icon_size * self._icon_scale()))
+            painter.drawPixmap(
+                (self.width() - size) // 2,
+                (self.height() - size) // 2,
+                size, size, pixmap,
+            )
         painter.end()
+
+
+class HeartButton(AnimatedButton):
+    LIKE_COLOR = "#FF3B5C"
+    IDLE_COLOR = "#FFFFFF"
+    IDLE_OPACITY = 0.7
+
+    def __init__(self):
+        super().__init__(28, 16)
+        self._liked = False
+        self._pop = 1.0
+        self._filled = svg_pixmap(ICONS["heart"], self.LIKE_COLOR)
+        self._outline = svg_pixmap(
+            ICONS["heart"], self.IDLE_COLOR,
+            opacity=self.IDLE_OPACITY, outline=True,
+        )
+        self._pop_anim = QPropertyAnimation(self, b"pop", self)
+        self._pop_anim.setDuration(360)
+        self._pop_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._pop_anim.setKeyValueAt(0.0, 1.0)
+        self._pop_anim.setKeyValueAt(0.35, 1.38)
+        self._pop_anim.setKeyValueAt(0.7, 0.94)
+        self._pop_anim.setKeyValueAt(1.0, 1.0)
+
+    def get_pop(self):
+        return self._pop
+
+    def set_pop(self, value):
+        self._pop = float(value)
+        self.update()
+
+    pop = pyqtProperty(float, get_pop, set_pop)
+
+    def _current_pixmap(self):
+        return self._filled if self._liked else self._outline
+
+    def _current_hover_color(self):
+        return QColor(self.LIKE_COLOR if self._liked else self.IDLE_COLOR)
+
+    def _hover_strength(self):
+        return 0.20 if self._liked else 0.14
+
+    def _icon_scale(self):
+        return self._scale * self._pop
+
+    def is_liked(self):
+        return self._liked
+
+    def set_liked(self, liked):
+        self._liked = bool(liked)
+        self.update()
+
+    def bounce(self):
+        self._pop_anim.stop()
+        self._pop_anim.setKeyValueAt(0.0, 1.0)
+        self._pop_anim.setKeyValueAt(0.35, 1.38)
+        self._pop_anim.setKeyValueAt(0.7, 0.94)
+        self._pop_anim.setKeyValueAt(1.0, 1.0)
+        self._pop_anim.start()
 
 
 class SeekSlider(QSlider):
@@ -885,9 +1138,11 @@ class TrackCard(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedWidth(CARD_WIDTH)
+        self._open_group = None
+        self._thumb = None
+        self._cover_ready = False
 
-        self.cover = QLabel()
-        self.cover.setFixedSize(96, 96)
+        self.cover = CrossfadeCover(96)
         self.title = self._label(14, "#FFFFFF", bold=True, wrap=True)
         self.artist = self._label(12, "#C0C0C0", wrap=True)
 
@@ -944,7 +1199,13 @@ class TrackCard(QWidget):
     def set_content(self, title, artist, thumb):
         if title != self.title.text():
             self._hold_until = 0.0
-        self.cover.setPixmap(cover_pixmap(thumb, 96, 8, self.devicePixelRatioF()))
+        if not self._cover_ready or thumb != self._thumb:
+            self.cover.set_pixmap(
+                cover_pixmap(thumb, 96, 8, self.devicePixelRatioF()),
+                animate=self._cover_ready,
+            )
+            self._thumb = thumb
+            self._cover_ready = True
         for label, value, lines in ((self.title, title, 4), (self.artist, artist, 2)):
             label.setText(value)
             metrics = label.fontMetrics()
@@ -975,7 +1236,7 @@ class TrackCard(QWidget):
         self.time_label.setText(format_time(value / 1000))
         self._bar.worker.seek(value / 1000)
 
-    def reposition(self):
+    def _target_pos(self):
         bar = self._bar.frameGeometry()
         screen = (QGuiApplication.screenAt(bar.center())
                   or QGuiApplication.primaryScreen()).geometry()
@@ -983,12 +1244,39 @@ class TrackCard(QWidget):
         y = bar.y() - self.height() - CARD_GAP
         if y < screen.top():
             y = bar.y() + bar.height() + CARD_GAP
-        self.move(x, y)
+        return QPoint(x, y)
+
+    def _stop_open_animation(self):
+        if self._open_group is not None:
+            self._open_group.stop()
+            self._open_group = None
+        self.setWindowOpacity(1.0)
+
+    def reposition(self):
+        self._stop_open_animation()
+        self.move(self._target_pos())
 
     def open(self):
-        self.reposition()
+        self._stop_open_animation()
+        target = self._target_pos()
+        self.move(target.x(), target.y() + CARD_SLIDE_OFFSET)
+        self.setWindowOpacity(0.0)
         self.show()
-        self.reposition()
+        self.raise_()
+        self._open_group = QParallelAnimationGroup(self)
+        slide = QPropertyAnimation(self, b"pos", self._open_group)
+        slide.setDuration(CARD_ANIM_MS)
+        slide.setStartValue(QPoint(target.x(), target.y() + CARD_SLIDE_OFFSET))
+        slide.setEndValue(target)
+        slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+        fade = QPropertyAnimation(self, b"windowOpacity", self._open_group)
+        fade.setDuration(CARD_ANIM_MS)
+        fade.setStartValue(0.0)
+        fade.setEndValue(1.0)
+        fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._open_group.addAnimation(slide)
+        self._open_group.addAnimation(fade)
+        self._open_group.start()
         focus_window(int(self.winId()))
         self.activateWindow()
         self._was_pressed = mouse_pressed()
@@ -1012,6 +1300,9 @@ class TrackCard(QWidget):
     def hideEvent(self, event):
         self._watch.stop()
         self.slider.dragging = False
+        if self._open_group is not None:
+            self._open_group.stop()
+        self.setWindowOpacity(1.0)
         super().hideEvent(event)
 
     def paintEvent(self, event):
@@ -1054,27 +1345,31 @@ class SettingsDialog(QDialog):
         self._add_slider(5, "bg_opacity", "Прозрачность фона", "%")
         self._add_color(6, "accent", "Акцентный цвет")
 
-        self._grid.addWidget(QLabel("Токен Яндекс Музыки"), 7, 0)
+        self.lock_check = QCheckBox("Закрепить на панели задач")
+        self.lock_check.toggled.connect(self._on_lock_toggled)
+        self._grid.addWidget(self.lock_check, 7, 0, 1, 3)
+
+        self._grid.addWidget(QLabel("Токен Яндекс Музыки"), 8, 0)
         self.token_edit = QLineEdit()
         self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.token_edit.setPlaceholderText("y0_...")
         self.token_edit.editingFinished.connect(self.commit_token)
-        self._grid.addWidget(self.token_edit, 7, 1)
+        self._grid.addWidget(self.token_edit, 8, 1)
         self.show_button = self._button("Показать", self._toggle_token)
-        self._grid.addWidget(self.show_button, 7, 2)
+        self._grid.addWidget(self.show_button, 8, 2)
 
         self.status = QLabel()
         self.status.setWordWrap(True)
-        self._grid.addWidget(self.status, 8, 1, 1, 2)
+        self._grid.addWidget(self.status, 9, 1, 1, 2)
         self._grid.addWidget(
-            self._button("Как получить токен?", self._show_help), 9, 1, 1, 2
+            self._button("Как получить токен?", self._show_help), 10, 1, 1, 2
         )
 
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         buttons.addWidget(self._button("Сбросить настройки", self._reset))
         buttons.addWidget(self._button("Закрыть", self.close))
-        self._grid.addLayout(buttons, 10, 0, 1, 3)
+        self._grid.addLayout(buttons, 11, 0, 1, 3)
         self._grid.setColumnStretch(1, 1)
 
     def _button(self, text, slot):
@@ -1104,6 +1399,10 @@ class SettingsDialog(QDialog):
     def _on_slider(self, key, value):
         if not self._updating:
             self._bar.apply_settings({key: value})
+
+    def _on_lock_toggled(self, checked):
+        if not self._updating:
+            self._bar.apply_settings({"locked": bool(checked)})
 
     def _pick_color(self, key):
         color = QColorDialog.getColor(
@@ -1168,6 +1467,7 @@ class SettingsDialog(QDialog):
         for key, (slider, label, suffix) in self._sliders.items():
             slider.setValue(settings[key])
             label.setText(f"{settings[key]} {suffix}")
+        self.lock_check.setChecked(bool(settings.get("locked", True)))
         self._updating = False
 
         self.setStyleSheet(
@@ -1178,6 +1478,7 @@ class SettingsDialog(QDialog):
             "QPushButton { background: #2D2D2D; color: #FFFFFF; padding: 6px 12px;"
             " border: 1px solid #454545; border-radius: 6px; }"
             "QPushButton:hover { background: #383838; }"
+            "QCheckBox { color: #FFFFFF; font-size: 12px; spacing: 8px; }"
             + slider_qss(settings["accent"])
         )
         for key, button in self._color_buttons.items():
@@ -1210,6 +1511,12 @@ class MusicBar(QWidget):
         self._fullscreen_hidden = False
         self._settings_dialog = None
         self._closing = False
+        self._optimistic_playing = None
+        self._play_lock_until = 0.0
+        self._icon_pixmaps = {
+            "play": svg_pixmap(ICONS["play"]),
+            "pause": svg_pixmap(ICONS["pause"]),
+        }
         self._background = QColor(self.settings["bg_color"])
 
         self.setWindowFlags(
@@ -1235,12 +1542,19 @@ class MusicBar(QWidget):
         self._window_timer.setInterval(400)
         self._window_timer.timeout.connect(self._keep_on_top)
 
+        self._play_lock_timer = QTimer(self)
+        self._play_lock_timer.setSingleShot(True)
+        self._play_lock_timer.setInterval(1200)
+        self._play_lock_timer.timeout.connect(self._end_play_lock)
+
         self._build_ui()
         self._build_tray()
         self._apply_visual_settings()
-        self.move(*self._target_position())
-        if not os.path.exists(CONFIG_PATH):
-            self.save_config()
+        target = self._target_position()
+        self.move(*target)
+        if self.settings["locked"]:
+            self._position = target
+        self.save_config()
 
         self.worker.track_changed.connect(self._on_track)
         self.worker.timeline_changed.connect(self._on_timeline)
@@ -1269,7 +1583,7 @@ class MusicBar(QWidget):
         self.root.addLayout(text, 1)
 
         self.btn_prev = self._media_button("prev", self.worker.previous)
-        self.btn_play = self._media_button("play", self.worker.play_pause)
+        self.btn_play = self._media_button("play", self._on_play_clicked)
         self.btn_next = self._media_button("next", self.worker.next)
         self.heart = HeartButton()
         self.heart.clicked.connect(lambda _=False: self._on_like())
@@ -1283,14 +1597,14 @@ class MusicBar(QWidget):
             widget.installEventFilter(self)
 
     def _media_button(self, icon, command):
-        button = QPushButton()
-        button.setFixedSize(28, 28)
-        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
-        button.setIconSize(QSize(16, 16))
-        button.setIcon(QIcon(svg_pixmap(ICONS[icon])))
+        button = AnimatedButton(28, 16)
+        button.set_icon_pixmap(self._icon_pixmaps.get(icon) or svg_pixmap(ICONS[icon]))
         button.clicked.connect(lambda _=False: command())
         return button
+
+    def _update_play_icon(self, playing):
+        self.btn_play.set_icon_pixmap(
+            self._icon_pixmaps["pause" if playing else "play"])
 
     def _build_tray(self):
         self._menu = QMenu()
@@ -1299,12 +1613,17 @@ class MusicBar(QWidget):
             lambda _=False: self.open_settings())
         self._menu.addAction("Сбросить позицию").triggered.connect(
             lambda _=False: self.reset_position())
+        self._lock_action = self._menu.addAction("Закрепить на панели задач")
+        self._lock_action.setCheckable(True)
+        self._lock_action.setChecked(bool(self.settings["locked"]))
+        self._lock_action.triggered.connect(
+            lambda checked=False: self.apply_settings({"locked": bool(checked)}))
         self._menu.addSeparator()
         self._menu.addAction("Выход").triggered.connect(
             lambda _=False: self.quit_app())
 
         self.tray = QSystemTrayIcon(QIcon(tray_pixmap(self.settings["accent"])), self)
-        self.tray.setToolTip("Music Bar")
+        self.tray.setToolTip(f"Music Bar {APP_VERSION}")
         self.tray.setContextMenu(self._menu)
         self.tray.show()
 
@@ -1314,8 +1633,15 @@ class MusicBar(QWidget):
 
     def apply_settings(self, values, save=True):
         old_height = self.settings["height"]
+        was_locked = bool(self.settings["locked"])
         self.settings = normalize_settings({**self.settings, **values})
         self._apply_visual_settings(old_height)
+        if self.settings["locked"]:
+            self._snap_locked()
+        elif was_locked:
+            self._position = (self.x(), self.y())
+        if hasattr(self, "_lock_action"):
+            self._lock_action.setChecked(bool(self.settings["locked"]))
         if self.card.isVisible():
             self.card.reposition()
         if save:
@@ -1335,25 +1661,30 @@ class MusicBar(QWidget):
         self.root.setContentsMargins(6, vertical, 6, vertical)
 
         if (width, height) != (self.width(), self.height()):
-            shift = 0 if old_height is None else old_height - height
-            x, y = self.x(), self.y() + shift  # нижний край остаётся на месте
             self.setFixedSize(width, height)
-            self.move(x, y)
-            if shift and self._position:
-                self._position = (self._position[0], self._position[1] + shift)
+            if self.settings["locked"]:
+                target = self._target_position()
+                self.move(*target)
+                self._position = target
+            else:
+                shift = 0 if old_height is None else old_height - height
+                x, y = self.x(), self.y() + shift  # нижний край остаётся на месте
+                self.move(x, y)
+                if shift and self._position:
+                    self._position = (self._position[0], self._position[1] + shift)
 
         accent = QColor(self.settings["accent"])
         self._background = QColor(self.settings["bg_color"])
         self._background.setAlpha(round(self.settings["bg_opacity"] * 2.55))
-        rgb = f"{accent.red()}, {accent.green()}, {accent.blue()}"
-        style = (
-            "QPushButton { background: transparent; border: none; border-radius: 5px; }"
-            f"QPushButton:hover {{ background: rgba({rgb}, 46); }}"
-            f"QPushButton:pressed {{ background: rgba({rgb}, 92); }}"
-        )
         for button in (self.btn_prev, self.btn_play, self.btn_next):
-            button.setStyleSheet(style)
+            button.set_hover_color(accent)
         self.card.set_accent(accent.name())
+
+    def _snap_locked(self):
+        target = self._target_position()
+        if (self.x(), self.y()) != target:
+            self.move(*target)
+        self._position = target
         self.tray.setIcon(QIcon(tray_pixmap(accent)))
         self.update()
 
@@ -1392,37 +1723,80 @@ class MusicBar(QWidget):
         return self._track["title"], self._track["artist"]
 
     def _on_track(self, data):
+        old_track = self._track
         old_key = self._track_key()
-        self._track = data
-        for button in self.buttons:
-            button.setEnabled(data is not None)
+        old_thumb = old_track.get("thumb") if old_track else None
 
         if data is None:
+            self._track = None
+            self._optimistic_playing = None
+            self._play_lock_until = 0.0
+            self._play_lock_timer.stop()
+            for button in self.buttons:
+                button.setEnabled(False)
             self._check_timer.stop()
             self.card.hide()
             self.title_label.set_color(QColor(255, 255, 255, 110))
             self.title_label.setText("Нет активного трека")
             self.artist_label.setText("")
-            self.cover.setPixmap(cover_pixmap(None, 30, 5, self.devicePixelRatioF()))
-            self.btn_play.setIcon(QIcon(svg_pixmap(ICONS["play"])))
+            self.cover.set_pixmap(
+                cover_pixmap(None, 30, 5, self.devicePixelRatioF()), animate=False)
+            self._update_play_icon(False)
             self.heart.set_liked(False)
             self.heart.setToolTip("")
             return
+
+        new_key = (data["title"], data["artist"])
+        if new_key != old_key:
+            self._optimistic_playing = None
+            self._play_lock_until = 0.0
+            self._play_lock_timer.stop()
+        elif (self._optimistic_playing is not None
+              and time.monotonic() < self._play_lock_until):
+            data["playing"] = self._optimistic_playing
+        else:
+            self._optimistic_playing = None
+
+        self._track = data
+        for button in self.buttons:
+            button.setEnabled(True)
 
         title = data["title"] or "Неизвестный трек"
         self.title_label.set_color("#FFFFFF")
         self.title_label.setText(title)
         self.artist_label.setText(data["artist"])
-        self.cover.setPixmap(
-            cover_pixmap(data["thumb"], 30, 5, self.devicePixelRatioF()))
-        self.btn_play.setIcon(
-            QIcon(svg_pixmap(ICONS["pause" if data["playing"] else "play"])))
+        if data["thumb"] != old_thumb:
+            self.cover.set_pixmap(
+                cover_pixmap(data["thumb"], 30, 5, self.devicePixelRatioF()),
+                animate=old_track is not None,
+            )
+        self._update_play_icon(bool(data["playing"]))
         self.card.set_content(title, data["artist"], data["thumb"])
 
-        if self._track_key() != old_key:
+        if new_key != old_key:
             self.heart.set_liked(False)
             self.heart.setToolTip("")
             self._check_timer.start()
+
+    def _on_play_clicked(self):
+        if self._track is None:
+            return
+        self._optimistic_playing = not bool(self._track.get("playing"))
+        self._play_lock_until = time.monotonic() + 1.2
+        self._track["playing"] = self._optimistic_playing
+        self._update_play_icon(self._optimistic_playing)
+        self._play_lock_timer.start()
+        self.worker.play_pause()
+
+    def _end_play_lock(self):
+        self._optimistic_playing = None
+        self._play_lock_until = 0.0
+        if self._track is None:
+            return
+        actual = self.worker.current_playing()
+        if actual is not None and bool(self._track.get("playing")) != bool(actual):
+            self._track["playing"] = bool(actual)
+            self._update_play_icon(bool(actual))
 
     def _on_timeline(self, position, duration):
         self._timeline = (position, duration)
@@ -1455,7 +1829,8 @@ class MusicBar(QWidget):
             return
         liked = not self.heart.is_liked()
         self.heart.set_liked(liked)
-        self.heart.bounce()
+        if liked:
+            self.heart.bounce()
         self.heart.setToolTip("Ставлю лайк…" if liked else "Убираю лайк…")
         self._pending_likes += 1
         self.ym.set_liked(token, self._current_track(), liked)
@@ -1479,6 +1854,18 @@ class MusicBar(QWidget):
 
     # ----------------------------------------------- Позиция и поверх окон
     def _target_position(self):
+        if self.settings["locked"]:
+            if self._position:
+                x, fallback_y = self._position
+            else:
+                x, fallback_y = default_position(self.width(), self.height())
+            y = taskbar_center_y(self.height())
+            if y is None:
+                y = fallback_y
+            center = QPoint(x + self.width() // 2, y + self.height() // 2)
+            if QGuiApplication.screenAt(center) is None:
+                x = default_position(self.width(), self.height())[0]
+            return x, y
         if self._position:
             center = QPoint(self._position[0] + self.width() // 2,
                             self._position[1] + self.height() // 2)
@@ -1489,7 +1876,10 @@ class MusicBar(QWidget):
 
     def reset_position(self):
         self._position = None
-        self.move(*self._target_position())
+        target = self._target_position()
+        self.move(*target)
+        if self.settings["locked"]:
+            self._position = target
         self.save_config()
 
     def _keep_on_top(self):
@@ -1507,6 +1897,8 @@ class MusicBar(QWidget):
             target = self._target_position()
             if (self.x(), self.y()) != target:
                 self.move(*target)
+                if self.settings["locked"]:
+                    self._position = target
         set_topmost(hwnd)
 
     def _show_menu(self, position):
@@ -1529,6 +1921,7 @@ class MusicBar(QWidget):
 
         if (kind == QEvent.Type.MouseButtonPress
                 and event.button() == Qt.MouseButton.LeftButton
+                and not self.settings["locked"]
                 and key_down(win32con.VK_MENU)):
             cursor = event.globalPosition().toPoint()
             self._drag_offset = cursor - self.pos()
@@ -1550,7 +1943,8 @@ class MusicBar(QWidget):
                     self.move(cursor - self._drag_offset)
                 return True
             if obj is self:
-                edge = (key_down(win32con.VK_MENU)
+                edge = (not self.settings["locked"]
+                        and key_down(win32con.VK_MENU)
                         and event.position().x() >= self.width() - RESIZE_MARGIN)
                 self.setCursor(Qt.CursorShape.SizeHorCursor if edge
                                else Qt.CursorShape.ArrowCursor)
@@ -1584,6 +1978,7 @@ class MusicBar(QWidget):
         self._closing = True
         self._window_timer.stop()
         self._check_timer.stop()
+        self._play_lock_timer.stop()
         self.card.hide()
         self.worker.stop()
         if not self.worker.wait(3000):
