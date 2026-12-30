@@ -195,10 +195,19 @@ def to_seconds(value):
 
 
 # ================================================================= Графика
-def svg_pixmap(path_data, color="#FFFFFF", size=32):
+def svg_pixmap(path_data, color="#FFFFFF", size=32, opacity=1.0, outline=False):
+    if outline:
+        style = (
+            f'fill="none" stroke="{color}" stroke-width="1.8" '
+            f'stroke-opacity="{opacity}" stroke-linejoin="round" '
+            'stroke-linecap="round"'
+        )
+    else:
+        alpha = f' fill-opacity="{opacity}"' if opacity < 1.0 else ""
+        style = f'fill="{color}"{alpha}'
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-        f'<path d="{path_data}" fill="{color}"/></svg>'
+        f'<path d="{path_data}" {style}/></svg>'
     )
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     pixmap = QPixmap(size, size)
@@ -768,15 +777,22 @@ class CoverLabel(QLabel):
 
 
 class HeartButton(QPushButton):
-    def __init__(self, accent):
+    LIKE_COLOR = "#FF3B5C"
+    IDLE_COLOR = "#FFFFFF"
+    IDLE_OPACITY = 0.7
+
+    def __init__(self):
         super().__init__()
         self.setFixedSize(28, 28)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._liked = False
         self._scale = 1.0
-        self._white = svg_pixmap(ICONS["heart"])
-        self.set_accent(accent)
+        self._filled = svg_pixmap(ICONS["heart"], self.LIKE_COLOR)
+        self._outline = svg_pixmap(
+            ICONS["heart"], self.IDLE_COLOR,
+            opacity=self.IDLE_OPACITY, outline=True,
+        )
         self._animation = QPropertyAnimation(self, b"iconScale", self)
         self._animation.setDuration(380)
         self._animation.setKeyValueAt(0.0, 1.0)
@@ -791,11 +807,6 @@ class HeartButton(QPushButton):
         self.update()
 
     iconScale = pyqtProperty(float, get_scale, set_scale)
-
-    def set_accent(self, accent):
-        self._accent = QColor(accent)
-        self._filled = svg_pixmap(ICONS["heart"], self._accent.name())
-        self.update()
 
     def is_liked(self):
         return self._liked
@@ -815,15 +826,15 @@ class HeartButton(QPushButton):
         if not self.isEnabled():
             painter.setOpacity(0.35)
         elif self.underMouse():
-            hover = QColor(self._accent)
-            hover.setAlpha(60)
+            hover = QColor(self.LIKE_COLOR if self._liked else self.IDLE_COLOR)
+            hover.setAlpha(48 if self._liked else 36)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(hover)
             painter.drawRoundedRect(QRectF(self.rect()), 5, 5)
         size = round(16 * self._scale)
         painter.drawPixmap(
             (self.width() - size) // 2, (self.height() - size) // 2, size, size,
-            self._filled if self._liked else self._white,
+            self._filled if self._liked else self._outline,
         )
         painter.end()
 
@@ -1260,7 +1271,7 @@ class MusicBar(QWidget):
         self.btn_prev = self._media_button("prev", self.worker.previous)
         self.btn_play = self._media_button("play", self.worker.play_pause)
         self.btn_next = self._media_button("next", self.worker.next)
-        self.heart = HeartButton(self.settings["accent"])
+        self.heart = HeartButton()
         self.heart.clicked.connect(lambda _=False: self._on_like())
 
         self.buttons = (self.btn_prev, self.btn_play, self.btn_next, self.heart)
@@ -1342,7 +1353,6 @@ class MusicBar(QWidget):
         )
         for button in (self.btn_prev, self.btn_play, self.btn_next):
             button.setStyleSheet(style)
-        self.heart.set_accent(accent)
         self.card.set_accent(accent.name())
         self.tray.setIcon(QIcon(tray_pixmap(accent)))
         self.update()
