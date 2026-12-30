@@ -6,7 +6,7 @@
 
 Готовый `MusicBar.exe` (Windows 11, 64-bit, без консольного окна) лежит в разделе **Releases**:
 
-- **Прямая ссылка на MusicBar.exe v1.0.0:** https://github.com/H1eP335/Music-bar/releases/download/v1.0.0/MusicBar.exe
+- **Прямая ссылка на MusicBar.exe v1.1.0:** https://github.com/H1eP335/Music-bar/releases/download/v1.1.0/MusicBar.exe
 - **Все релизы:** https://github.com/H1eP335/Music-bar/releases
 
 Просто запустите `MusicBar.exe` двойным кликом — Python и библиотеки устанавливать не нужно. Если Windows SmartScreen покажет предупреждение о неизвестном издателе, нажмите «Подробнее» → «Выполнить в любом случае».
