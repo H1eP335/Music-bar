@@ -1,23 +1,31 @@
 # -*- coding: utf-8 -*-
 """
-Music Bar — оверлей-плеер для панели задач Windows 11.
+Music Bar — мини-плеер поверх панели задач Windows 11.
 
-  • Управление воспроизведением через Windows SMTC (winrt, asyncio в QThread).
-  • Реальный «лайк» в Яндекс Музыке: фокус на окно музыки (AttachThreadInput +
-    SetForegroundWindow), клавиша F виртуальным кодом 0x46 (независимо от
-    раскладки), мгновенный возврат фокуса пользователю.
-  • Alt + ЛКМ — перетаскивание; Alt + ЛКМ за правый край — растягивание.
-  • ПКМ по виджету и меню трея — окно настроек с живым предпросмотром.
-  • Все параметры сразу пишутся в config.json рядом с .exe / скриптом.
+  * Трек, обложка, таймлайн и управление: Windows SMTC.
+  * Лайки: API Яндекс Музыки (библиотека yandex-music).
+  * Настройки: %APPDATA%/MusicBar/config.json
+  * Alt + ЛКМ: перетащить; Alt + ЛКМ за правый край: растянуть.
 """
 
 import asyncio
 import ctypes
 import json
 import os
+import queue
+import re
 import sys
 import threading
 import time
+from collections import namedtuple
+from ctypes import wintypes
+from datetime import datetime, timezone
+
+# В windowed-сборке PyInstaller stdout/stderr отсутствуют
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 import win32api
 import win32con
@@ -25,105 +33,75 @@ import win32gui
 import win32process
 
 from PyQt6.QtCore import (
-    QByteArray,
-    QEasingCurve,
-    QEvent,
-    QPoint,
-    QPropertyAnimation,
-    QRectF,
-    QSize,
-    Qt,
-    QThread,
-    QTimer,
-    pyqtProperty,
-    pyqtSignal,
+    QByteArray, QEvent, QObject, QPoint, QPropertyAnimation, QRectF, QSize,
+    Qt, QThread, QTimer, QUrl, pyqtProperty, pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QColor,
-    QGuiApplication,
-    QIcon,
-    QPainter,
-    QPainterPath,
-    QPen,
-    QPixmap,
+    QColor, QCursor, QDesktopServices, QGuiApplication, QIcon, QPainter,
+    QPainterPath, QPen, QPixmap,
 )
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
-    QApplication,
-    QColorDialog,
-    QDialog,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QMenu,
-    QPushButton,
-    QSizePolicy,
-    QSlider,
-    QSystemTrayIcon,
-    QVBoxLayout,
-    QWidget,
+    QApplication, QColorDialog, QDialog, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QSlider,
+    QSystemTrayIcon, QVBoxLayout, QWidget,
 )
-
-# ------------------------------------------------------------------ winrt
-WINRT_AVAILABLE = False
-MediaManager = PlaybackStatus = None
-Buffer = DataReader = InputStreamOptions = None
 
 try:
     from winrt.windows.media.control import (
         GlobalSystemMediaTransportControlsSessionManager as MediaManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
     )
-    from winrt.windows.storage.streams import Buffer, DataReader
-
+    from winrt.windows.storage.streams import Buffer, DataReader, InputStreamOptions
     WINRT_AVAILABLE = True
 except Exception:
-    pass
+    WINRT_AVAILABLE = False
 
-try:
-    from winrt.windows.storage.streams import InputStreamOptions
-except Exception:
-    InputStreamOptions = None
-
-# -------------------------------------------------------------- Константы
-if getattr(sys, "frozen", False):
-    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
-else:
-    APP_DIR = os.path.dirname(os.path.abspath(__file__))
-
-CONFIG_PATH = os.path.join(APP_DIR, "config.json")
-
-DEFAULT_WIDTH = 360
-DEFAULT_HEIGHT = 42
-DEFAULT_FONT_SIZE = 13
-DEFAULT_BG_COLOR = "#202020"
-DEFAULT_BG_OPACITY = 92
-DEFAULT_ACCENT = "#FF3B5C"
-
-DEFAULT_X = 175
-BOTTOM_GAP = 2          # при высоте 42 даёт y = высота_экрана - 44
-BORDER_RADIUS = 8
-RESIZE_MARGIN = 8       # зона захвата правого края
-MARQUEE_GAP = 30
-VK_F = 0x46
-
-WIDTH_RANGE = (260, 650)
-HEIGHT_RANGE = (34, 56)
-FONT_RANGE = (10, 16)
-OPACITY_RANGE = (20, 100)
-
-# True — сердечко переключается (как и хоткей F в Яндекс Музыке).
-# False — всегда закрашивается красным при нажатии.
-HEART_TOGGLES = True
+# ================================================================ Константы
+APP_DATA_DIR = os.path.join(
+    os.environ.get("APPDATA", os.path.expanduser("~")), "MusicBar"
+)
+CONFIG_PATH = os.path.join(APP_DATA_DIR, "config.json")
+# Конфиг прошлой версии (рядом с exe/скриптом) — для однократного переноса
+LEGACY_CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(
+        sys.executable if getattr(sys, "frozen", False) else __file__
+    )),
+    "config.json",
+)
 
 DEFAULT_SETTINGS = {
-    "width": DEFAULT_WIDTH,
-    "height": DEFAULT_HEIGHT,
-    "font_size": DEFAULT_FONT_SIZE,
-    "bg_color": DEFAULT_BG_COLOR,
-    "bg_opacity": DEFAULT_BG_OPACITY,
-    "accent": DEFAULT_ACCENT,
+    "width": 360,
+    "height": 42,
+    "font_size": 13,
+    "bg_color": "#202020",
+    "bg_opacity": 92,
+    "accent": "#FF3B5C",
+    "ym_token": "",
 }
+LIMITS = {
+    "width": (260, 650),
+    "height": (34, 56),
+    "font_size": (10, 16),
+    "bg_opacity": (20, 100),
+}
+
+DEFAULT_X = 175
+BOTTOM_GAP = 2
+RESIZE_MARGIN = 8
+MARQUEE_GAP = 30
+CARD_WIDTH = 320
+CARD_TEXT_WIDTH = CARD_WIDTH - 14 * 2 - 96 - 12
+CARD_GAP = 8
+TICKS_PER_SECOND = 10_000_000
+
+# True:  лайкать только трек, совпавший по названию и артисту.
+# False: если совпадения нет, брать первый результат поиска.
+STRICT_MATCH = True
+
+TOKEN_HELP_URL = "https://github.com/MarshalX/yandex-music-api/discussions/513"
+
+Track = namedtuple("Track", "title artist duration")
 
 ICONS = {
     "play": "M8 5v14l11-7z",
@@ -136,572 +114,569 @@ ICONS = {
 }
 
 MENU_QSS = """
-QMenu {
-    background-color: #2B2B2B;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 8px;
-    padding: 4px;
-}
-QMenu::item {
-    padding: 6px 26px 6px 14px;
-    border-radius: 4px;
-    color: #FFFFFF;
-}
-QMenu::item:selected { background-color: rgba(255, 255, 255, 0.12); }
-QMenu::separator {
-    height: 1px;
-    background: rgba(255, 255, 255, 0.10);
-    margin: 4px 8px;
-}
+QMenu { background: #2B2B2B; border: 1px solid #454545; padding: 4px; }
+QMenu::item { color: #FFFFFF; padding: 6px 26px 6px 14px; border-radius: 4px; }
+QMenu::item:selected { background: #404040; }
+QMenu::separator { height: 1px; background: #454545; margin: 4px 8px; }
 """
 
-# --------------------------------------------------------------- WinAPI
-_user32 = ctypes.WinDLL("user32", use_last_error=True)
-_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-_user32.SetWindowPos.restype = ctypes.c_bool
-_user32.SetWindowPos.argtypes = [
-    ctypes.c_void_p, ctypes.c_void_p,
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
-]
-_user32.AttachThreadInput.restype = ctypes.c_bool
-_user32.AttachThreadInput.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_bool]
-_kernel32.QueryFullProcessImageNameW.restype = ctypes.c_bool
-_kernel32.QueryFullProcessImageNameW.argtypes = [
-    ctypes.c_void_p, ctypes.c_uint,
-    ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint),
-]
-
-
-# ---------------------------------------------------------------- Конфиг
-def _clamp(value, lo, hi, default):
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return default
-    return max(lo, min(hi, number))
-
-
-def _valid_color(value, default):
-    try:
-        color = QColor(str(value))
-        if color.isValid():
-            return color.name()
-    except Exception:
-        pass
-    return default
+# ================================================================== Конфиг
+def clean_token(value):
+    """Принимает токен, 'OAuth <токен>' или ссылку с access_token=."""
+    text = str(value or "").strip().strip("\"'")
+    match = re.search(r"access_token=([^&\s]+)", text)
+    if match:
+        return match.group(1)
+    if text.lower().startswith("oauth "):
+        text = text[6:].strip()
+    return text
 
 
 def normalize_settings(raw):
     data = dict(DEFAULT_SETTINGS)
-    if isinstance(raw, dict):
-        data["width"] = _clamp(raw.get("width"), *WIDTH_RANGE, DEFAULT_WIDTH)
-        data["height"] = _clamp(raw.get("height"), *HEIGHT_RANGE, DEFAULT_HEIGHT)
-        data["font_size"] = _clamp(raw.get("font_size"), *FONT_RANGE, DEFAULT_FONT_SIZE)
-        data["bg_opacity"] = _clamp(
-            raw.get("bg_opacity"), *OPACITY_RANGE, DEFAULT_BG_OPACITY
-        )
-        data["bg_color"] = _valid_color(raw.get("bg_color"), DEFAULT_BG_COLOR)
-        data["accent"] = _valid_color(raw.get("accent"), DEFAULT_ACCENT)
+    for name, (low, high) in LIMITS.items():
+        try:
+            data[name] = max(low, min(high, int(raw.get(name, data[name]))))
+        except (TypeError, ValueError):
+            pass
+    for name in ("bg_color", "accent"):
+        color = QColor(str(raw.get(name, data[name])))
+        if color.isValid():
+            data[name] = color.name()
+    data["ym_token"] = clean_token(raw.get("ym_token", ""))
     return data
 
 
 def load_config():
-    raw = {}
+    path = CONFIG_PATH if os.path.exists(CONFIG_PATH) else LEGACY_CONFIG_PATH
     try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as file:
-            data = json.load(file)
-        if isinstance(data, dict):
-            raw = data
-    except Exception:
+        with open(path, "r", encoding="utf-8") as file:
+            raw = json.load(file)
+    except (OSError, ValueError):
         raw = {}
-
-    settings = normalize_settings(raw)
-
-    x = y = None
+    if not isinstance(raw, dict):
+        raw = {}
     try:
-        x = int(raw.get("x"))
-        y = int(raw.get("y"))
-    except (TypeError, ValueError):
-        x = y = None
-    return settings, x, y
+        position = (int(raw["x"]), int(raw["y"]))
+    except (KeyError, TypeError, ValueError):
+        position = None
+    return normalize_settings(raw), position
 
 
-def save_config(settings, x, y):
+def save_config(settings, position):
     data = dict(settings)
-    data["x"] = int(x)
-    data["y"] = int(y)
-    temp_path = CONFIG_PATH + ".tmp"
+    if position:
+        data["x"], data["y"] = position
     try:
+        os.makedirs(APP_DATA_DIR, exist_ok=True)
+        temp_path = CONFIG_PATH + ".tmp"
         with open(temp_path, "w", encoding="utf-8") as file:
             json.dump(data, file, ensure_ascii=False, indent=2)
         os.replace(temp_path, CONFIG_PATH)
-        return True
-    except Exception:
-        try:
-            os.remove(temp_path)
-        except Exception:
-            pass
-        return False
+    except OSError:
+        pass
 
 
-def default_position(width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT):
-    screen = QGuiApplication.primaryScreen()
-    if screen is None:
-        return DEFAULT_X, 0
-    geometry = screen.geometry()
-    x = min(DEFAULT_X, max(0, geometry.width() - width))
-    y = max(0, geometry.height() - BOTTOM_GAP - height)
+def default_position(width, height):
+    area = QGuiApplication.primaryScreen().geometry()
+    x = area.x() + min(DEFAULT_X, max(0, area.width() - width))
+    y = area.y() + area.height() - BOTTOM_GAP - height
     return x, y
 
 
-# ------------------------------------------------------------- Графика
-def svg_pixmap(path_d, color="#FFFFFF", size=32):
+def format_time(seconds):
+    total = max(0, int(seconds))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def to_seconds(value):
+    """TimeSpan из winrt: timedelta или число 100-нс тиков."""
+    if hasattr(value, "total_seconds"):
+        return value.total_seconds()
+    return getattr(value, "duration", value) / TICKS_PER_SECOND
+
+
+# ================================================================= Графика
+def svg_pixmap(path_data, color="#FFFFFF", size=32):
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-        f'<path d="{path_d}" fill="{color}"/></svg>'
+        f'<path d="{path_data}" fill="{color}"/></svg>'
     )
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     renderer.render(painter, QRectF(0, 0, size, size))
     painter.end()
     return pixmap
 
 
-def rounded_pixmap(pixmap, size=30, radius=5):
-    scaled = pixmap.scaled(
-        size, size,
-        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-        Qt.TransformationMode.SmoothTransformation,
-    )
-    x = (scaled.width() - size) // 2
-    y = (scaled.height() - size) // 2
-    cropped = scaled.copy(x, y, size, size)
-
-    result = QPixmap(size, size)
+def cover_pixmap(data, size, radius, ratio=1.0):
+    """Скруглённая обложка или заглушка с нотой (с учётом DPI)."""
+    pixels = max(1, round(size * ratio))
+    result = QPixmap(pixels, pixels)
     result.fill(Qt.GlobalColor.transparent)
     painter = QPainter(result)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
     path = QPainterPath()
-    path.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
+    path.addRoundedRect(QRectF(0, 0, pixels, pixels), radius * ratio, radius * ratio)
     painter.setClipPath(path)
-    painter.drawPixmap(0, 0, cropped)
+
+    source = QPixmap()
+    if data and source.loadFromData(data):
+        scaled = source.scaled(
+            pixels, pixels,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        painter.drawPixmap(
+            (pixels - scaled.width()) // 2, (pixels - scaled.height()) // 2, scaled
+        )
+    else:
+        painter.fillRect(result.rect(), QColor(58, 58, 58))
+        font = painter.font()
+        font.setFamily("Segoe UI Symbol")
+        font.setPixelSize(max(1, pixels // 2))
+        painter.setFont(font)
+        painter.setPen(QColor(165, 165, 165))
+        painter.drawText(result.rect(), Qt.AlignmentFlag.AlignCenter, "♪")
     painter.end()
+    result.setDevicePixelRatio(ratio)
     return result
 
 
-def placeholder_cover(size=30, radius=5):
-    pixmap = QPixmap(size, size)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    path = QPainterPath()
-    path.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
-    painter.fillPath(path, QColor(58, 58, 58))
-    font = painter.font()
-    font.setFamily("Segoe UI Symbol")
-    font.setPixelSize(int(size * 0.55))
-    painter.setFont(font)
-    painter.setPen(QColor(165, 165, 165))
-    painter.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, "♪")
-    painter.end()
-    return pixmap
-
-
 def tray_pixmap(accent):
-    size = 32
-    pixmap = QPixmap(size, size)
+    pixmap = QPixmap(32, 32)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor(accent))
-    painter.drawRoundedRect(QRectF(0, 0, size, size), 8, 8)
+    painter.drawRoundedRect(QRectF(0, 0, 32, 32), 8, 8)
     font = painter.font()
-    font.setFamily("Segoe UI Symbol")
-    font.setPixelSize(20)
+    font.setPixelSize(21)
     font.setBold(True)
     painter.setFont(font)
-    painter.setPen(QColor(255, 255, 255))
-    painter.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, "♪")
+    painter.setPen(QColor("#FFFFFF"))
+    painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "♪")
     painter.end()
     return pixmap
 
 
-# ------------------------------------------- Лайк в Яндекс Музыке (WinAPI)
-MUSIC_TITLE_MARKERS = ("яндекс музыка", "yandex music", "music.yandex")
-MUSIC_PROCESSES = {
-    "яндекс музыка.exe",
-    "yandex музыка.exe",
-    "yandex music.exe",
-    "yandexmusic.exe",
+def slider_qss(accent):
+    return (
+        "QSlider::groove:horizontal { height: 4px; background: #454545;"
+        " border-radius: 2px; }"
+        f"QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}"
+        "QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0;"
+        f" border-radius: 7px; background: {accent}; }}"
+    )
+
+
+# ================================================================== WinAPI
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_user32.SetWindowPos.argtypes = [
+    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, wintypes.UINT,
+]
+_user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+_user32.IsZoomed.argtypes = [wintypes.HWND]
+_user32.GetShellWindow.argtypes = []
+_user32.GetShellWindow.restype = wintypes.HWND
+
+# Окна оболочки Windows, которые не считаются полноэкранными приложениями
+SHELL_CLASSES = {
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow",
+    "MultitaskingViewFrame", "ForegroundStaging",
+    "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow",
 }
-BROWSER_PROCESSES = {"browser.exe"}
 
 
-def _process_name(hwnd):
-    try:
-        _, pid = win32process.GetWindowThreadProcessId(hwnd)
-        if not pid:
-            return ""
-        handle = win32api.OpenProcess(
-            win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid
-        )
-        if not handle:
-            return ""
-        try:
-            buffer = ctypes.create_unicode_buffer(1024)
-            size = ctypes.c_uint(len(buffer))
-            ok = _kernel32.QueryFullProcessImageNameW(
-                ctypes.c_void_p(int(handle)), 0, buffer, ctypes.byref(size)
-            )
-            if not ok:
-                return ""
-            return os.path.basename(buffer.value).lower()
-        finally:
-            win32api.CloseHandle(handle)
-    except Exception:
-        return ""
+def key_down(virtual_key):
+    return bool(win32api.GetAsyncKeyState(virtual_key) & 0x8000)
 
 
-def find_music_window():
-    """Ищет окно Яндекс Музыки: по заголовку либо по имени процесса."""
-    candidates = []
-
-    def _callback(hwnd, _):
-        try:
-            if not win32gui.IsWindowVisible(hwnd):
-                return
-            title = win32gui.GetWindowText(hwnd) or ""
-            low = title.lower()
-
-            score = 0
-            if any(marker in low for marker in MUSIC_TITLE_MARKERS):
-                score = 3
-            else:
-                process = _process_name(hwnd)
-                if process in MUSIC_PROCESSES:
-                    score = 2
-                elif process in BROWSER_PROCESSES and (
-                    "музык" in low or "music" in low
-                ):
-                    score = 1
-
-            if score:
-                if not win32gui.IsIconic(hwnd):
-                    score += 1
-                candidates.append((score, hwnd))
-        except Exception:
-            pass
-
-    try:
-        win32gui.EnumWindows(_callback, None)
-    except Exception:
-        return None
-
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1]
+def mouse_pressed():
+    return any(
+        key_down(key)
+        for key in (win32con.VK_LBUTTON, win32con.VK_RBUTTON, win32con.VK_MBUTTON)
+    )
 
 
-def _attach(thread_a, thread_b):
-    if not thread_a or not thread_b or thread_a == thread_b:
-        return False
-    try:
-        return bool(_user32.AttachThreadInput(thread_a, thread_b, True))
-    except Exception:
-        return False
-
-
-def _detach(thread_a, thread_b):
-    if not thread_a or not thread_b or thread_a == thread_b:
-        return
-    try:
-        _user32.AttachThreadInput(thread_a, thread_b, False)
-    except Exception:
-        pass
+def set_topmost(hwnd):
+    flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE
+    _user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, flags)
 
 
 def focus_window(hwnd):
-    """AttachThreadInput + SetForegroundWindow. True — окно реально в фокусе."""
-    if not hwnd or not win32gui.IsWindow(hwnd):
-        return False
-
     try:
-        if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        foreground = win32gui.GetForegroundWindow()
+        current = win32api.GetCurrentThreadId()
+        other = (
+            win32process.GetWindowThreadProcessId(foreground)[0] if foreground else 0
+        )
+        attached = bool(
+            other and other != current
+            and _user32.AttachThreadInput(current, other, True)
+        )
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                _user32.AttachThreadInput(current, other, False)
     except Exception:
         pass
 
+
+def monitor_rect(hwnd):
+    monitor = win32api.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    return tuple(win32api.GetMonitorInfo(monitor)["Monitor"])
+
+
+def is_fullscreen_over(widget_hwnd):
+    """True, если активное окно занимает весь монитор, где стоит виджет."""
     try:
-        current_thread = win32api.GetCurrentThreadId()
-        target_thread = win32process.GetWindowThreadProcessId(hwnd)[0]
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd or hwnd == _user32.GetShellWindow():
+            return False
+        if win32gui.GetClassName(hwnd) in SHELL_CLASSES:
+            return False
+        if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+            return False
+        style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
+        has_caption = (style & win32con.WS_CAPTION) == win32con.WS_CAPTION
+        if has_caption and _user32.IsZoomed(hwnd):
+            return False  # обычное развёрнутое окно
+        screen = monitor_rect(widget_hwnd)
+        if monitor_rect(hwnd) != screen:
+            return False
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        return (left <= screen[0] and top <= screen[1]
+                and right >= screen[2] and bottom >= screen[3])
     except Exception:
         return False
 
-    try:
-        foreground = win32gui.GetForegroundWindow()
-        foreground_thread = (
-            win32process.GetWindowThreadProcessId(foreground)[0] if foreground else 0
-        )
-    except Exception:
-        foreground_thread = 0
 
-    attached = []
-    for thread_id in (foreground_thread, target_thread):
-        if _attach(current_thread, thread_id):
-            attached.append(thread_id)
-
-    try:
-        for _ in range(4):
-            try:
-                win32gui.BringWindowToTop(hwnd)
-            except Exception:
-                pass
-            try:
-                win32gui.SetForegroundWindow(hwnd)
-            except Exception:
-                pass
-            try:
-                if win32gui.GetForegroundWindow() == hwnd:
-                    return True
-            except Exception:
-                pass
-            time.sleep(0.02)
-        return False
-    finally:
-        for thread_id in reversed(attached):
-            _detach(current_thread, thread_id)
-
-
-def send_like_to_yandex_music():
-    """Возвращает (успех, сообщение). Клавиша F уходит виртуальным кодом."""
-    target = find_music_window()
-    if not target:
-        return False, "Окно Яндекс Музыки не найдено"
-
-    try:
-        previous = win32gui.GetForegroundWindow()
-    except Exception:
-        previous = 0
-
-    try:
-        was_iconic = bool(win32gui.IsIconic(target))
-    except Exception:
-        was_iconic = False
-
-    if not focus_window(target):
-        return False, "Не удалось передать фокус окну Яндекс Музыки"
-
-    try:
-        time.sleep(0.08)                      # ждём 80 мс после фокуса
-        if win32gui.GetForegroundWindow() != target:
-            return False, "Окно Яндекс Музыки не удержало фокус"
-
-        win32api.keybd_event(VK_F, 0, 0, 0)   # F — независимо от раскладки
-        time.sleep(0.015)
-        win32api.keybd_event(VK_F, 0, win32con.KEYEVENTF_KEYUP, 0)
-    except Exception as error:
-        return False, f"Не удалось отправить клавишу: {error}"
-    finally:
-        time.sleep(0.05)                      # ждём 50 мс и возвращаем фокус
-        if previous and previous != target and win32gui.IsWindow(previous):
-            focus_window(previous)
-        if was_iconic and win32gui.IsWindow(target):
-            try:
-                win32gui.ShowWindow(target, win32con.SW_MINIMIZE)
-            except Exception:
-                pass
-
-    return True, "Лайк отправлен"
-
-
-# ------------------------------------------------------ SMTC (asyncio)
+# ==================================================================== SMTC
 class MediaWorker(QThread):
-    update = pyqtSignal(dict)
+    track_changed = pyqtSignal(object)           # dict или None
+    timeline_changed = pyqtSignal(float, float)  # позиция, длительность (сек)
 
     def __init__(self):
         super().__init__()
         self._loop = None
-        self._task = None
         self._session = None
-        self._last_key = object()
         self._stopped = threading.Event()
+        self._last_state = object()
+        self._thumb = None
+        self._thumb_retries = 0
+        self._timeline_start = 0.0
 
     def run(self):
         if not WINRT_AVAILABLE:
-            self.update.emit({"status": "none"})
             return
-
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        self._loop = loop
-        self._task = loop.create_task(self._main())
         try:
-            loop.run_until_complete(self._task)
-        except (asyncio.CancelledError, Exception):
+            asyncio.run(self._main())
+        except Exception:
             pass
-        finally:
-            try:
-                pending = asyncio.all_tasks(loop)
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    loop.run_until_complete(
-                        asyncio.gather(*pending, return_exceptions=True)
-                    )
-            except Exception:
-                pass
-            try:
-                loop.close()
-            except Exception:
-                pass
-            self._loop = None
 
     def stop(self):
         self._stopped.set()
-        loop, task = self._loop, self._task
-        if loop is not None and task is not None:
-            try:
-                loop.call_soon_threadsafe(task.cancel)
-            except RuntimeError:
-                pass
 
     async def _main(self):
+        self._loop = asyncio.get_running_loop()
         manager = None
-        while manager is None and not self._stopped.is_set():
-            try:
-                manager = await MediaManager.request_async()
-            except Exception:
-                await asyncio.sleep(2.0)
-
         while not self._stopped.is_set():
             try:
+                if manager is None:
+                    manager = await MediaManager.request_async()
                 await self._poll(manager)
             except Exception:
-                self._emit({"status": "none"}, ("none",))
-            await asyncio.sleep(1.0)
+                manager = None
+                self._emit_none()
+            await asyncio.sleep(0.5)
+        self._loop = None
+
+    def _emit_none(self):
+        self._session = None
+        if self._last_state is not None:
+            self._last_state = None
+            self.track_changed.emit(None)
+        self.timeline_changed.emit(0.0, 0.0)
 
     async def _poll(self, manager):
-        try:
-            session = manager.get_current_session()
-        except Exception:
-            session = None
-        self._session = session
-
+        session = manager.get_current_session()
         if session is None:
-            self._emit({"status": "none"}, ("none",))
+            self._emit_none()
             return
 
+        props = await session.try_get_media_properties_async()
+        info = session.get_playback_info()
+        self._session = session
+        playing = info.playback_status == PlaybackStatus.PLAYING
+        title, artist = props.title or "", props.artist or ""
+        state = (title, artist, playing)
+        previous = self._last_state
+
+        if not isinstance(previous, tuple) or previous[:2] != (title, artist):
+            self._thumb = None
+            self._thumb_retries = 6  # обложка часто приходит позже названия
+
+        thumb_updated = False
+        if self._thumb_retries > 0:
+            self._thumb_retries -= 1
+            thumb = await self._read_thumbnail(props)
+            if thumb and thumb != self._thumb:
+                self._thumb = thumb
+                thumb_updated = True
+
+        if state != previous or thumb_updated:
+            self._last_state = state
+            self.track_changed.emit({
+                "title": title, "artist": artist,
+                "playing": playing, "thumb": self._thumb,
+            })
+
+        self._emit_timeline(session, info, playing)
+
+    def _emit_timeline(self, session, info, playing):
         try:
-            props = await session.try_get_media_properties_async()
-            info = session.get_playback_info()
-            playing = info.playback_status == PlaybackStatus.PLAYING
-            title = props.title or ""
-            artist = props.artist or ""
-            app_id = getattr(session, "source_app_user_model_id", "") or ""
+            timeline = session.get_timeline_properties()
+            start = to_seconds(timeline.start_time)
+            duration = max(0.0, to_seconds(timeline.end_time) - start)
+            position = to_seconds(timeline.position) - start
         except Exception:
-            self._emit({"status": "none"}, ("none",))
+            self.timeline_changed.emit(0.0, 0.0)
             return
 
-        key = (app_id, title, artist, bool(playing))
-        if key == self._last_key:
-            return
+        if playing:
+            # SMTC обновляет позицию редко — досчитываем прошедшее время
+            try:
+                updated = timeline.last_updated_time
+                if updated.tzinfo is None:
+                    updated = updated.replace(tzinfo=timezone.utc)
+                elapsed = (datetime.now(timezone.utc) - updated).total_seconds()
+                if 0 < elapsed < 6 * 3600:
+                    position += elapsed * (info.playback_rate or 1.0)
+            except Exception:
+                pass
 
-        thumbnail = await self._read_thumbnail(props)
-        self._emit(
-            {
-                "status": "playing" if playing else "paused",
-                "title": title,
-                "artist": artist,
-                "thumb": thumbnail,
-            },
-            key,
-        )
-
-    def _emit(self, data, key):
-        if key == self._last_key:
-            return
-        self._last_key = key
-        self.update.emit(data)
+        self._timeline_start = start
+        self.timeline_changed.emit(min(max(position, 0.0), duration), duration)
 
     @staticmethod
     async def _read_thumbnail(props):
+        stream = None
         try:
-            reference = getattr(props, "thumbnail", None)
-            if reference is None:
+            if props.thumbnail is None:
                 return None
-            stream = await reference.open_read_async()
+            stream = await props.thumbnail.open_read_async()
             size = int(stream.size)
-            if size <= 0 or size > 8_000_000:
+            if not 0 < size <= 8_000_000:
                 return None
-
-            try:  # вариант 1: чтение в WinRT Buffer
-                buffer = Buffer(size)
-                options = (
-                    InputStreamOptions.NONE if InputStreamOptions is not None else 0
-                )
-                await stream.read_async(buffer, size, options)
-                reader = DataReader.from_buffer(buffer)
-                length = int(buffer.length)
-                if length > 0:
-                    data = bytearray(length)
-                    result = reader.read_bytes(data)
-                    if isinstance(result, (bytes, bytearray)) and len(result):
-                        return bytes(result)
-                    return bytes(data)
-            except Exception:
-                pass
-
-            reader = DataReader(stream)  # вариант 2: DataReader из потока
-            loaded = await reader.load_async(size)
-            if loaded <= 0:
-                return None
-            data = bytearray(loaded)
-            result = reader.read_bytes(data)
-            if isinstance(result, (bytes, bytearray)) and len(result):
-                return bytes(result)
+            buffer = await stream.read_async(
+                Buffer(size), size, InputStreamOptions.NONE
+            )
+            data = bytearray(buffer.length)
+            DataReader.from_buffer(buffer).read_bytes(data)
             return bytes(data)
         except Exception:
             return None
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
-    def _send(self, method_name):
+    # ---- команды из GUI-потока ----
+    def _call(self, method, *args):
         loop = self._loop
-        if loop is None or self._stopped.is_set():
+        if loop is None:
             return
 
         async def runner():
-            session = self._session
-            if session is None:
-                return
             try:
-                await getattr(session, method_name)()
+                if self._session is not None:
+                    await getattr(self._session, method)(*args)
             except Exception:
                 pass
 
+        coroutine = runner()
         try:
-            asyncio.run_coroutine_threadsafe(runner(), loop)
+            asyncio.run_coroutine_threadsafe(coroutine, loop)
         except RuntimeError:
-            pass
+            coroutine.close()
 
     def previous(self):
-        self._send("try_skip_previous_async")
+        self._call("try_skip_previous_async")
 
     def play_pause(self):
-        self._send("try_toggle_play_pause_async")
+        self._call("try_toggle_play_pause_async")
 
     def next(self):
-        self._send("try_skip_next_async")
+        self._call("try_skip_next_async")
+
+    def seek(self, seconds):
+        ticks = int((self._timeline_start + seconds) * TICKS_PER_SECOND)
+        self._call("try_change_playback_position_async", ticks)
 
 
-# ------------------------------------------------------ Бегущая строка
+# ========================================================== Яндекс Музыка
+class ServiceError(Exception):
+    pass
+
+
+def normalize(text):
+    text = str(text or "").casefold().replace("ё", "е")
+    return " ".join(re.findall(r"\w+", text))
+
+
+def core_title(text):
+    return normalize(re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(text or "")))
+
+
+def contains_words(haystack, needle):
+    return bool(needle) and f" {needle} " in f" {haystack} "
+
+
+def pick_track(results, track):
+    """Лучшее совпадение: название + артист, затем близость длительности."""
+    want_full = normalize(track.title)
+    want_core = core_title(track.title)
+    want_artist = normalize(track.artist)
+    matches = []
+
+    for index, item in enumerate(results[:10]):
+        full = normalize(f"{item.title} {item.version or ''}")
+        names = [normalize(artist.name) for artist in (item.artists or [])]
+        title_ok = (want_full in (normalize(item.title), full)
+                    or (want_core and want_core == core_title(item.title)))
+        artist_ok = not want_artist or any(
+            contains_words(want_artist, name) or contains_words(name, want_artist)
+            for name in names
+        )
+        if title_ok and artist_ok:
+            gap = 0
+            if item.duration_ms and track.duration:
+                gap = abs(item.duration_ms / 1000 - track.duration)
+            matches.append((gap > 3, full != want_full, index, item))
+
+    if matches:
+        return min(matches, key=lambda match: match[:3])[3]
+    if STRICT_MATCH or not results:
+        return None
+    return results[0]
+
+
+class YandexMusicService(QObject):
+    """Все запросы к API идут по очереди в одном фоновом потоке."""
+
+    like_result = pyqtSignal(object, bool, str, str)  # ключ, лайк, вид, ошибка
+    auth_status = pyqtSignal(bool, str)
+
+    def __init__(self):
+        super().__init__()
+        self._jobs = queue.Queue()
+        self._client = None
+        self._token = None
+        self._ids = {}
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            self._jobs.get()()
+
+    def _connect(self, token):
+        if self._client is None or token != self._token:
+            from yandex_music import Client
+
+            client = Client(token).init()
+            self._client, self._token = client, token
+            self._ids.clear()
+        return self._client
+
+    def _resolve(self, client, track):
+        key = (track.title, track.artist)
+        if key not in self._ids:
+            query = f"{track.artist} {track.title}".strip()
+            search = client.search(query, type_="track")
+            results = search.tracks.results if search and search.tracks else []
+            item = pick_track(list(results or []), track)
+            if item is None:
+                raise ServiceError("Трек не найден в Яндекс Музыке")
+            track_id = str(item.id)
+            if item.albums:
+                track_id += f":{item.albums[0].id}"
+            self._ids[key] = track_id
+        return self._ids[key]
+
+    def _describe(self, error):
+        if isinstance(error, ServiceError):
+            return str(error)
+        if isinstance(error, ImportError):
+            return "Не установлен пакет yandex-music"
+        name = type(error).__name__
+        if name == "UnauthorizedError":
+            self._client = None
+            return "Токен Яндекс Музыки не принят"
+        if name in ("NetworkError", "TimedOutError"):
+            return "Нет связи с Яндекс Музыкой"
+        return f"Ошибка Яндекс Музыки: {name}"
+
+    def verify(self, token):
+        def job():
+            try:
+                self._client = None
+                account = self._connect(token).me.account
+                if not account or not account.uid:
+                    raise ServiceError("Токен Яндекс Музыки не принят")
+                name = account.display_name or account.login
+                self.auth_status.emit(True, f"✓ Подключено: {name}")
+            except Exception as error:
+                self.auth_status.emit(False, self._describe(error))
+
+        self._jobs.put(job)
+
+    def check(self, token, track):
+        def job():
+            key = (track.title, track.artist)
+            try:
+                client = self._connect(token)
+                track_id = self._resolve(client, track)
+                likes = client.users_likes_tracks()
+                liked_ids = {str(t.id) for t in (likes.tracks if likes else [])}
+                liked = track_id.split(":")[0] in liked_ids
+                self.like_result.emit(key, liked, "check", "")
+            except Exception as error:
+                self.like_result.emit(key, False, "check", self._describe(error))
+
+        self._jobs.put(job)
+
+    def set_liked(self, token, track, liked):
+        def job():
+            key = (track.title, track.artist)
+            try:
+                client = self._connect(token)
+                track_id = self._resolve(client, track)
+                action = (client.users_likes_tracks_add if liked
+                          else client.users_likes_tracks_remove)
+                if not action(track_id):
+                    raise ServiceError("Яндекс Музыка не приняла изменение")
+                self.like_result.emit(key, liked, "set", "")
+            except Exception as error:
+                self.like_result.emit(key, not liked, "set", self._describe(error))
+
+        self._jobs.put(job)
+
+
+# ================================================================= Виджеты
 class MarqueeLabel(QWidget):
-    def __init__(self, color, font_px=12, bold=False, parent=None):
-        super().__init__(parent)
+    def __init__(self, color):
+        super().__init__()
         self._text = ""
         self._color = QColor(color)
         self._offset = 0
@@ -709,131 +684,122 @@ class MarqueeLabel(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(30)
         self._timer.timeout.connect(self._tick)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMinimumWidth(0)
-        self.set_font_px(font_px, bold)
 
-    def set_font_px(self, px, bold=False):
+    def set_font_px(self, pixels, bold):
         font = self.font()
         font.setFamily("Segoe UI")
-        font.setPixelSize(int(px))
-        font.setBold(bool(bold))
+        font.setPixelSize(pixels)
+        font.setBold(bold)
         self.setFont(font)
-        self._offset = 0
-        self._pause = 20
-        self._sync_timer()
-        self.update()
+        self._restart()
 
     def set_color(self, color):
         self._color = QColor(color)
         self.update()
 
     def setText(self, text):
-        text = text or ""
-        if text == self._text:
-            return
-        self._text = text
-        self._offset = 0
-        self._pause = 20
-        self._sync_timer()
-        self.update()
+        if text != self._text:
+            self._text = text
+            self._restart()
 
-    def _needs_scroll(self):
-        if not self._text:
-            return False
-        return self.fontMetrics().horizontalAdvance(self._text) > self.width()
-
-    def _sync_timer(self):
-        if self._needs_scroll():
-            if not self._timer.isActive():
-                self._timer.start()
+    def _restart(self):
+        self._offset, self._pause = 0, 30
+        if self._text and self.fontMetrics().horizontalAdvance(self._text) > self.width():
+            self._timer.start()
         else:
             self._timer.stop()
+        self.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._offset = 0
-        self._sync_timer()
+        self._restart()
 
     def _tick(self):
-        if self._pause > 0:
+        if self._pause:
             self._pause -= 1
             return
         self._offset += 1
-        if self._offset > self.fontMetrics().horizontalAdvance(self._text) + MARQUEE_GAP:
-            self._offset = 0
-            self._pause = 15
+        if self._offset >= self.fontMetrics().horizontalAdvance(self._text) + MARQUEE_GAP:
+            self._offset, self._pause = 0, 30
         self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         painter.setFont(self.font())
         painter.setPen(self._color)
         metrics = self.fontMetrics()
         baseline = (self.height() + metrics.ascent() - metrics.descent()) // 2
-
-        if self._needs_scroll():
-            painter.setClipRect(self.rect())
-            width = metrics.horizontalAdvance(self._text)
-            painter.drawText(-self._offset, baseline, self._text)
-            painter.drawText(-self._offset + width + MARQUEE_GAP, baseline, self._text)
-        else:
-            painter.drawText(0, baseline, self._text)
+        painter.drawText(-self._offset, baseline, self._text)
+        if self._timer.isActive():
+            step = metrics.horizontalAdvance(self._text) + MARQUEE_GAP
+            painter.drawText(step - self._offset, baseline, self._text)
         painter.end()
 
 
-# ------------------------------------------------------ Кнопка «сердечко»
+class CoverLabel(QLabel):
+    clicked = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(30, 30)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mousePressEvent(self, event):
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self.rect().contains(event.position().toPoint())):
+            self.clicked.emit()
+
+
 class HeartButton(QPushButton):
-    def __init__(self, accent, parent=None):
-        super().__init__(parent)
+    def __init__(self, accent):
+        super().__init__()
         self.setFixedSize(28, 28)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._liked = False
         self._scale = 1.0
-        self._anim = None
-        self._accent = QColor(accent)
-        self._pix_white = svg_pixmap(ICONS["heart"], "#FFFFFF")
-        self._pix_accent = svg_pixmap(ICONS["heart"], self._accent.name())
-
-    def is_liked(self):
-        return self._liked
-
-    def set_liked(self, liked):
-        self._liked = bool(liked)
-        self.update()
-
-    def set_accent(self, color):
-        self._accent = QColor(color)
-        self._pix_accent = svg_pixmap(ICONS["heart"], self._accent.name())
-        self.update()
+        self._white = svg_pixmap(ICONS["heart"])
+        self.set_accent(accent)
+        self._animation = QPropertyAnimation(self, b"iconScale", self)
+        self._animation.setDuration(380)
+        self._animation.setKeyValueAt(0.0, 1.0)
+        self._animation.setKeyValueAt(0.4, 1.45)
+        self._animation.setKeyValueAt(1.0, 1.0)
 
     def get_scale(self):
         return self._scale
 
     def set_scale(self, value):
-        self._scale = float(value)
+        self._scale = value
         self.update()
 
     iconScale = pyqtProperty(float, get_scale, set_scale)
 
+    def set_accent(self, accent):
+        self._accent = QColor(accent)
+        self._filled = svg_pixmap(ICONS["heart"], self._accent.name())
+        self.update()
+
+    def is_liked(self):
+        return self._liked
+
+    def set_liked(self, liked):
+        self._liked = liked
+        self.update()
+
     def bounce(self):
-        animation = QPropertyAnimation(self, b"iconScale", self)
-        animation.setDuration(380)
-        animation.setKeyValueAt(0.0, 1.0)
-        animation.setKeyValueAt(0.35, 1.45)
-        animation.setKeyValueAt(1.0, 1.0)
-        animation.setEasingCurve(QEasingCurve.Type.OutBack)
-        self._anim = animation
-        animation.start()
+        self._animation.stop()
+        self._animation.start()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-
         if not self.isEnabled():
             painter.setOpacity(0.35)
         elif self.underMouse():
@@ -842,201 +808,386 @@ class HeartButton(QPushButton):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(hover)
             painter.drawRoundedRect(QRectF(self.rect()), 5, 5)
-
-        pixmap = self._pix_accent if self._liked else self._pix_white
-        size = max(1, int(round(16 * self._scale)))
+        size = round(16 * self._scale)
         painter.drawPixmap(
-            (self.width() - size) // 2,
-            (self.height() - size) // 2,
-            size, size, pixmap,
+            (self.width() - size) // 2, (self.height() - size) // 2, size, size,
+            self._filled if self._liked else self._white,
         )
         painter.end()
 
 
-# -------------------------------------------------------- Окно настроек
+class SeekSlider(QSlider):
+    """Клик сразу перематывает в нужную точку."""
+
+    seek_requested = pyqtSignal(int)
+
+    def __init__(self):
+        super().__init__(Qt.Orientation.Horizontal)
+        self.dragging = False
+        self.setFixedHeight(18)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _value_at(self, x):
+        ratio = (x - 7) / max(1, self.width() - 14)
+        ratio = min(1.0, max(0.0, ratio))
+        return round(self.minimum() + ratio * (self.maximum() - self.minimum()))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.dragging = True
+            self.setValue(self._value_at(event.position().x()))
+
+    def mouseMoveEvent(self, event):
+        if self.dragging:
+            self.setValue(self._value_at(event.position().x()))
+
+    def mouseReleaseEvent(self, event):
+        if self.dragging and event.button() == Qt.MouseButton.LeftButton:
+            self.setValue(self._value_at(event.position().x()))
+            self.dragging = False
+            self.seek_requested.emit(self.value())
+
+
+# ========================================================== Карточка трека
+class TrackCard(QWidget):
+    def __init__(self, bar):
+        super().__init__(None)
+        self._bar = bar
+        self._hold_until = 0.0
+        self._was_pressed = False
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedWidth(CARD_WIDTH)
+
+        self.cover = QLabel()
+        self.cover.setFixedSize(96, 96)
+        self.title = self._label(14, "#FFFFFF", bold=True, wrap=True)
+        self.artist = self._label(12, "#C0C0C0", wrap=True)
+
+        text = QVBoxLayout()
+        text.setSpacing(4)
+        text.addWidget(self.title)
+        text.addWidget(self.artist)
+        text.addStretch(1)
+
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        top.addWidget(self.cover, 0, Qt.AlignmentFlag.AlignTop)
+        top.addLayout(text)
+
+        self.slider = SeekSlider()
+        self.slider.valueChanged.connect(self._on_value)
+        self.slider.seek_requested.connect(self._on_seek)
+
+        self.time_label = self._label(11, "#A0A0A0")
+        self.total_label = self._label(11, "#A0A0A0")
+        times = QHBoxLayout()
+        times.addWidget(self.time_label)
+        times.addStretch(1)
+        times.addWidget(self.total_label)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 12)
+        root.setSpacing(6)
+        root.addLayout(top)
+        root.addWidget(self.slider)
+        root.addLayout(times)
+
+        self._watch = QTimer(self)
+        self._watch.setInterval(30)
+        self._watch.timeout.connect(self._check_outside_click)
+
+    def _label(self, pixels, color, bold=False, wrap=False):
+        label = QLabel()
+        font = label.font()
+        font.setFamily("Segoe UI")
+        font.setPixelSize(pixels)
+        font.setBold(bold)
+        label.setFont(font)
+        label.setStyleSheet(f"color: {color};")
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        if wrap:
+            label.setWordWrap(True)
+            label.setFixedWidth(CARD_TEXT_WIDTH)
+        return label
+
+    def set_accent(self, accent):
+        self.slider.setStyleSheet(slider_qss(accent))
+
+    def set_content(self, title, artist, thumb):
+        if title != self.title.text():
+            self._hold_until = 0.0
+        self.cover.setPixmap(cover_pixmap(thumb, 96, 8, self.devicePixelRatioF()))
+        for label, value, lines in ((self.title, title, 4), (self.artist, artist, 2)):
+            label.setText(value)
+            metrics = label.fontMetrics()
+            needed = metrics.boundingRect(
+                0, 0, CARD_TEXT_WIDTH, 1000, Qt.TextFlag.TextWordWrap.value, value
+            ).height()
+            label.setFixedHeight(min(needed, metrics.lineSpacing() * lines) + 2)
+        self.layout().activate()
+        self.setFixedHeight(self.layout().sizeHint().height())
+        if self.isVisible():
+            self.reposition()
+
+    def set_timeline(self, position, duration):
+        self.slider.setEnabled(duration > 0)
+        self.total_label.setText(format_time(duration) if duration > 0 else "--:--")
+        if self.slider.dragging or time.monotonic() < self._hold_until:
+            return
+        self.slider.setRange(0, max(1, int(duration * 1000)))
+        self.slider.setValue(int(position * 1000))
+        self.time_label.setText(format_time(position))
+
+    def _on_value(self, value):
+        if self.slider.dragging:
+            self.time_label.setText(format_time(value / 1000))
+
+    def _on_seek(self, value):
+        self._hold_until = time.monotonic() + 1.5  # ждём ответ плеера
+        self.time_label.setText(format_time(value / 1000))
+        self._bar.worker.seek(value / 1000)
+
+    def reposition(self):
+        bar = self._bar.frameGeometry()
+        screen = (QGuiApplication.screenAt(bar.center())
+                  or QGuiApplication.primaryScreen()).geometry()
+        x = max(screen.left(), min(bar.x(), screen.right() - self.width() + 1))
+        y = bar.y() - self.height() - CARD_GAP
+        if y < screen.top():
+            y = bar.y() + bar.height() + CARD_GAP
+        self.move(x, y)
+
+    def open(self):
+        self.reposition()
+        self.show()
+        self.reposition()
+        focus_window(int(self.winId()))
+        self.activateWindow()
+        self._was_pressed = mouse_pressed()
+        self._watch.start()
+
+    def _check_outside_click(self):
+        # Страховка на случай, если Windows не отдала карточке фокус
+        pressed = mouse_pressed()
+        if pressed and not self._was_pressed:
+            cursor = QCursor.pos()
+            if not (self.frameGeometry().contains(cursor)
+                    or self._bar.frameGeometry().contains(cursor)):
+                self.hide()
+        self._was_pressed = pressed
+
+    def event(self, event):
+        if event.type() == QEvent.Type.WindowDeactivate:
+            self.hide()
+        return super().event(event)
+
+    def hideEvent(self, event):
+        self._watch.stop()
+        self.slider.dragging = False
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+        painter.fillPath(path, QColor(32, 32, 32, 245))
+        painter.setPen(QPen(QColor(255, 255, 255, 30), 1))
+        painter.drawPath(path)
+        painter.end()
+
+
+# ========================================================== Окно настроек
 class SettingsDialog(QDialog):
     def __init__(self, bar):
         super().__init__(None)
         self._bar = bar
         self._updating = False
-        self._sliders = []
+        self._sliders = {}
+        self._color_buttons = {}
         self.setWindowTitle("Настройки — Music Bar")
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.setMinimumWidth(440)
-        self._build()
-        self.sync_from_config()
+        self.setMinimumWidth(500)
 
-    def _build(self):
-        grid = QGridLayout(self)
-        grid.setContentsMargins(18, 16, 18, 16)
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(12)
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(18, 16, 18, 16)
+        self._grid.setSpacing(11)
 
-        title = QLabel("Параметры виджета")
-        title.setStyleSheet("font-size: 15px; font-weight: 600; color: #FFFFFF;")
-        grid.addWidget(title, 0, 0, 1, 3)
+        self.warning = QLabel()
+        self.warning.setWordWrap(True)
+        self.warning.setStyleSheet("color: #FFC83D;")
+        self.warning.hide()
+        self._grid.addWidget(self.warning, 0, 0, 1, 3)
 
-        hint = QLabel("Изменения применяются мгновенно и сразу сохраняются в config.json")
-        hint.setStyleSheet("color: #9A9A9A; font-size: 11px;")
-        grid.addWidget(hint, 1, 0, 1, 3)
+        self._add_slider(1, "width", "Ширина виджета", "px")
+        self._add_slider(2, "height", "Высота виджета", "px")
+        self._add_slider(3, "font_size", "Размер шрифта трека", "px")
+        self._add_color(4, "bg_color", "Цвет фона")
+        self._add_slider(5, "bg_opacity", "Прозрачность фона", "%")
+        self._add_color(6, "accent", "Акцентный цвет")
 
-        row = 2
-        self.width_slider = self._add_slider(grid, row, "Ширина виджета", WIDTH_RANGE, "px")
-        row += 1
-        self.height_slider = self._add_slider(grid, row, "Высота виджета", HEIGHT_RANGE, "px")
-        row += 1
-        self.font_slider = self._add_slider(grid, row, "Размер шрифта трека", FONT_RANGE, "px")
-        row += 1
+        self._grid.addWidget(QLabel("Токен Яндекс Музыки"), 7, 0)
+        self.token_edit = QLineEdit()
+        self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token_edit.setPlaceholderText("y0_...")
+        self.token_edit.editingFinished.connect(self.commit_token)
+        self._grid.addWidget(self.token_edit, 7, 1)
+        self.show_button = self._button("Показать", self._toggle_token)
+        self._grid.addWidget(self.show_button, 7, 2)
 
-        grid.addWidget(QLabel("Цвет фона"), row, 0)
-        self.bg_button = QPushButton()
-        self.bg_button.setFixedHeight(30)
-        self.bg_button.clicked.connect(lambda: self._pick_color("bg_color"))
-        grid.addWidget(self.bg_button, row, 1, 1, 2)
-        row += 1
-
-        self.opacity_slider = self._add_slider(
-            grid, row, "Прозрачность фона", OPACITY_RANGE, "%"
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self._grid.addWidget(self.status, 8, 1, 1, 2)
+        self._grid.addWidget(
+            self._button("Как получить токен?", self._show_help), 9, 1, 1, 2
         )
-        row += 1
-
-        grid.addWidget(QLabel("Акцентный цвет"), row, 0)
-        self.accent_button = QPushButton()
-        self.accent_button.setFixedHeight(30)
-        self.accent_button.clicked.connect(lambda: self._pick_color("accent"))
-        grid.addWidget(self.accent_button, row, 1, 1, 2)
-        row += 1
 
         buttons = QHBoxLayout()
         buttons.addStretch(1)
-        reset_button = QPushButton("Сбросить настройки")
-        reset_button.clicked.connect(self._reset)
-        close_button = QPushButton("Закрыть")
-        close_button.clicked.connect(self.close)
-        buttons.addWidget(reset_button)
-        buttons.addWidget(close_button)
-        grid.addLayout(buttons, row, 0, 1, 3)
+        buttons.addWidget(self._button("Сбросить настройки", self._reset))
+        buttons.addWidget(self._button("Закрыть", self.close))
+        self._grid.addLayout(buttons, 10, 0, 1, 3)
+        self._grid.setColumnStretch(1, 1)
 
-        grid.setColumnStretch(1, 1)
+    def _button(self, text, slot):
+        button = QPushButton(text)
+        button.setAutoDefault(False)  # Enter в поле токена не жмёт кнопки
+        button.clicked.connect(lambda _=False: slot())
+        return button
 
-    def _add_slider(self, grid, row, text, bounds, suffix):
-        label = QLabel(text)
+    def _add_slider(self, row, key, text, suffix):
         slider = QSlider(Qt.Orientation.Horizontal)
-        slider.setRange(bounds[0], bounds[1])
-        slider.setSingleStep(1)
-        slider.setPageStep(5)
-        value_label = QLabel()
-        value_label.setMinimumWidth(56)
-        value_label.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-        grid.addWidget(label, row, 0)
-        grid.addWidget(slider, row, 1)
-        grid.addWidget(value_label, row, 2)
-        slider.valueChanged.connect(self._on_change)
-        self._sliders.append((slider, value_label, suffix))
-        return slider
+        slider.setRange(*LIMITS[key])
+        value = QLabel()
+        value.setMinimumWidth(56)
+        value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._grid.addWidget(QLabel(text), row, 0)
+        self._grid.addWidget(slider, row, 1)
+        self._grid.addWidget(value, row, 2)
+        self._sliders[key] = (slider, value, suffix)
+        slider.valueChanged.connect(lambda number, name=key: self._on_slider(name, number))
 
-    def _update_labels(self):
-        for slider, label, suffix in self._sliders:
-            label.setText(f"{slider.value()} {suffix}")
+    def _add_color(self, row, key, text):
+        button = self._button("", lambda name=key: self._pick_color(name))
+        self._color_buttons[key] = button
+        self._grid.addWidget(QLabel(text), row, 0)
+        self._grid.addWidget(button, row, 1, 1, 2)
 
-    def _set_swatch(self, button, hex_color):
-        color = QColor(hex_color)
-        text_color = "#000000" if color.lightness() > 140 else "#FFFFFF"
-        button.setText(color.name().upper())
-        button.setStyleSheet(
-            f"QPushButton {{ background-color: {color.name()}; color: {text_color};"
-            f" border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 6px;"
-            f" padding: 4px 10px; }}"
-            f"QPushButton:hover {{ border: 1px solid rgba(255, 255, 255, 0.65); }}"
+    def _on_slider(self, key, value):
+        if not self._updating:
+            self._bar.apply_settings({key: value})
+
+    def _pick_color(self, key):
+        color = QColorDialog.getColor(
+            QColor(self._bar.settings[key]), self, "Выбор цвета"
+        )
+        if color.isValid():
+            self._bar.apply_settings({key: color.name()})
+
+    def _reset(self):
+        # Токен при сбросе внешнего вида не удаляется
+        self._bar.apply_settings(
+            {k: v for k, v in DEFAULT_SETTINGS.items() if k != "ym_token"}
         )
 
-    def _apply_style(self):
-        accent = self._bar.settings["accent"]
-        self.setStyleSheet(
-            f"""
-            QDialog {{ background-color: #202020; }}
-            QLabel {{ color: #FFFFFF; font-size: 12px; }}
-            QSlider::groove:horizontal {{
-                height: 4px; background: #3C3C3C; border-radius: 2px;
-            }}
-            QSlider::sub-page:horizontal {{
-                background: {accent}; border-radius: 2px;
-            }}
-            QSlider::handle:horizontal {{
-                width: 16px; height: 16px; margin: -6px 0;
-                border-radius: 8px; background: #FFFFFF;
-            }}
-            QPushButton {{
-                background-color: #2D2D2D; color: #FFFFFF;
-                border: 1px solid rgba(255, 255, 255, 0.12);
-                border-radius: 6px; padding: 6px 14px;
-            }}
-            QPushButton:hover {{ background-color: #383838; }}
-            QPushButton:pressed {{ background-color: #454545; }}
-            """
+    def commit_token(self):
+        token = clean_token(self.token_edit.text())
+        if token != self._bar.settings["ym_token"]:
+            self.status.setText("")
+            self._bar.set_token(token)
+
+    def _toggle_token(self):
+        hidden = self.token_edit.echoMode() == QLineEdit.EchoMode.Password
+        self.token_edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if hidden else QLineEdit.EchoMode.Password
         )
+        self.show_button.setText("Скрыть" if hidden else "Показать")
+
+    def _show_help(self):
+        box = QMessageBox(self)
+        box.setWindowTitle("Как получить токен")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(
+            "1. Установите в Яндекс Браузер расширение «Яндекс Музыка Токен» "
+            "(Yandex Music Token).\n"
+            "2. Откройте music.yandex.ru под своим аккаунтом.\n"
+            "3. Через расширение скопируйте токен вида y0_...\n"
+            "4. Вставьте его в поле «Токен Яндекс Музыки».\n\n"
+            "Расширение стороннее: ставьте его только по ссылке из инструкции "
+            "библиотеки yandex-music. Токен даёт доступ к вашему аккаунту, "
+            "никому его не передавайте."
+        )
+        guide = box.addButton("Инструкция со ссылками", QMessageBox.ButtonRole.ActionRole)
+        site = box.addButton("Открыть music.yandex.ru", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Закрыть", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is guide:
+            QDesktopServices.openUrl(QUrl(TOKEN_HELP_URL))
+        elif box.clickedButton() is site:
+            QDesktopServices.openUrl(QUrl("https://music.yandex.ru"))
+
+    def set_warning(self, text):
+        self.warning.setText(text)
+        self.warning.setVisible(bool(text))
+
+    def set_status(self, ok, text):
+        self.status.setStyleSheet(f"color: {'#6CCB5F' if ok else '#FF6B6B'};")
+        self.status.setText(text)
 
     def sync_from_config(self):
         settings = self._bar.settings
         self._updating = True
-        try:
-            self.width_slider.setValue(int(settings["width"]))
-            self.height_slider.setValue(int(settings["height"]))
-            self.font_slider.setValue(int(settings["font_size"]))
-            self.opacity_slider.setValue(int(settings["bg_opacity"]))
-            self._set_swatch(self.bg_button, settings["bg_color"])
-            self._set_swatch(self.accent_button, settings["accent"])
-            self._update_labels()
-            self._apply_style()
-        finally:
-            self._updating = False
+        for key, (slider, label, suffix) in self._sliders.items():
+            slider.setValue(settings[key])
+            label.setText(f"{settings[key]} {suffix}")
+        self._updating = False
 
-    def _on_change(self):
-        if self._updating:
-            return
-        self._update_labels()
-        self._bar.apply_settings(
-            {
-                "width": self.width_slider.value(),
-                "height": self.height_slider.value(),
-                "font_size": self.font_slider.value(),
-                "bg_opacity": self.opacity_slider.value(),
-            }
+        self.setStyleSheet(
+            "QDialog, QMessageBox { background: #202020; }"
+            "QLabel { color: #FFFFFF; font-size: 12px; }"
+            "QLineEdit { background: #2D2D2D; color: #FFFFFF; padding: 5px 8px;"
+            " border: 1px solid #454545; border-radius: 6px; }"
+            "QPushButton { background: #2D2D2D; color: #FFFFFF; padding: 6px 12px;"
+            " border: 1px solid #454545; border-radius: 6px; }"
+            "QPushButton:hover { background: #383838; }"
+            + slider_qss(settings["accent"])
         )
+        for key, button in self._color_buttons.items():
+            color = QColor(settings[key])
+            text = "#000000" if color.lightness() > 140 else "#FFFFFF"
+            button.setText(color.name().upper())
+            button.setStyleSheet(
+                f"background: {color.name()}; color: {text};"
+                " border: 1px solid #777777; border-radius: 6px; padding: 6px;"
+            )
+        if not self.token_edit.hasFocus():
+            self.token_edit.setText(settings["ym_token"])
 
-    def _pick_color(self, key):
-        current = QColor(self._bar.settings[key])
-        chosen = QColorDialog.getColor(current, self, "Выбор цвета")
-        if chosen.isValid():
-            self._bar.apply_settings({key: chosen.name()})
-
-    def _reset(self):
-        self._bar.apply_settings(dict(DEFAULT_SETTINGS))
+    def hideEvent(self, event):
+        self.commit_token()
+        super().hideEvent(event)
 
 
-# ------------------------------------------------------------ Главное окно
+# ============================================================ Главное окно
 class MusicBar(QWidget):
-    like_failed = pyqtSignal(str)
-
     def __init__(self):
         super().__init__()
-
-        self.settings, start_x, start_y = load_config()
-
+        self.settings, self._position = load_config()
+        self._track = None
+        self._timeline = (0.0, 0.0)
+        self._pending_likes = 0
         self._drag_offset = None
         self._resizing = False
-        self._resize_start_x = 0
-        self._resize_start_w = 0
-        self._cursor_shape = Qt.CursorShape.ArrowCursor
-        self._playing = None
-        self._track_key = None
+        self._resize_origin = (0, 0)
+        self._fullscreen_hidden = False
         self._settings_dialog = None
-        self._tray_menu = None
         self._closing = False
-        self._bg_color = QColor(DEFAULT_BG_COLOR)
-        self._accent = QColor(self.settings["accent"])
+        self._background = QColor(self.settings["bg_color"])
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -1044,432 +1195,371 @@ class MusicBar(QWidget):
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setWindowTitle("Music Bar")
 
         self.worker = MediaWorker()
-        self.tray = None
+        self.ym = YandexMusicService()
+        self.card = TrackCard(self)
+
+        self._check_timer = QTimer(self)
+        self._check_timer.setSingleShot(True)
+        self._check_timer.setInterval(900)  # пауза на случай быстрого листания
+        self._check_timer.timeout.connect(self._check_like)
+
+        self._window_timer = QTimer(self)
+        self._window_timer.setInterval(400)
+        self._window_timer.timeout.connect(self._keep_on_top)
 
         self._build_ui()
         self._build_tray()
         self._apply_visual_settings()
+        self.move(*self._target_position())
+        if not os.path.exists(CONFIG_PATH):
+            self.save_config()
 
-        if self._is_position_valid(start_x, start_y):
-            self.move(start_x, start_y)
-        else:
-            self.move(*default_position(self.width(), self.height()))
+        self.worker.track_changed.connect(self._on_track)
+        self.worker.timeline_changed.connect(self._on_timeline)
+        self.ym.like_result.connect(self._on_like_result)
+        self.ym.auth_status.connect(self._on_auth_status)
 
-        self._on_media_update({"status": "none"})
-
-        QApplication.instance().installEventFilter(self)
-
-        self._top_timer = QTimer(self)
-        self._top_timer.timeout.connect(self._enforce_topmost)
-        self._top_timer.start(400)
-
-        self.like_failed.connect(self._on_like_failed)
-        self.worker.update.connect(self._on_media_update)
+        self._on_track(None)
         self.worker.start()
+        self._window_timer.start()
 
-        if not WINRT_AVAILABLE:
-            QTimer.singleShot(
-                1500,
-                lambda: self.tray.showMessage(
-                    "Music Bar",
-                    "Не установлены пакеты winrt-Windows.* — трек не определяется",
-                    QSystemTrayIcon.MessageIcon.Warning,
-                    6000,
-                ),
-            )
-
-    # ------------------------------------------------------------- UI
+    # ------------------------------------------------------------------ UI
     def _build_ui(self):
         self.root = QHBoxLayout(self)
-        self.root.setContentsMargins(6, 5, 6, 5)
         self.root.setSpacing(6)
 
-        self.cover = QLabel()
-        self.cover.setFixedSize(30, 30)
-        self.cover.setPixmap(placeholder_cover())
-        self.cover.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.cover = CoverLabel()
+        self.cover.clicked.connect(self._toggle_card)
+        self.title_label = MarqueeLabel("#FFFFFF")
+        self.artist_label = MarqueeLabel("#C0C0C0")
 
-        self.title_label = MarqueeLabel(QColor("#FFFFFF"), DEFAULT_FONT_SIZE, True)
-        self.artist_label = MarqueeLabel(QColor("#C0C0C0"), 10, False)
+        text = QVBoxLayout()
+        text.setSpacing(0)
+        text.addWidget(self.title_label)
+        text.addWidget(self.artist_label)
+        self.root.addWidget(self.cover)
+        self.root.addLayout(text, 1)
 
-        text_box = QVBoxLayout()
-        text_box.setContentsMargins(0, 0, 0, 0)
-        text_box.setSpacing(0)
-        text_box.addWidget(self.title_label)
-        text_box.addWidget(self.artist_label)
+        self.btn_prev = self._media_button("prev", self.worker.previous)
+        self.btn_play = self._media_button("play", self.worker.play_pause)
+        self.btn_next = self._media_button("next", self.worker.next)
+        self.heart = HeartButton(self.settings["accent"])
+        self.heart.clicked.connect(lambda _=False: self._on_like())
 
-        self.root.addWidget(self.cover, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.root.addLayout(text_box, 1)
+        self.buttons = (self.btn_prev, self.btn_play, self.btn_next, self.heart)
+        for button in self.buttons:
+            self.root.addWidget(button)
 
-        self.btn_prev = self._make_button("prev")
-        self.btn_play = self._make_button("play")
-        self.btn_next = self._make_button("next")
-        self.heart = HeartButton(self._accent)
+        self.setMouseTracking(True)
+        for widget in (self, self.cover, *self.buttons):
+            widget.installEventFilter(self)
 
-        self.btn_prev.clicked.connect(lambda: self.worker.previous())
-        self.btn_play.clicked.connect(lambda: self.worker.play_pause())
-        self.btn_next.clicked.connect(lambda: self.worker.next())
-        self.heart.clicked.connect(self._on_like)
-
-        for button in (self.btn_prev, self.btn_play, self.btn_next, self.heart):
-            button.setEnabled(False)
-            self.root.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
-
-    def _make_button(self, icon_key):
+    def _media_button(self, icon, command):
         button = QPushButton()
         button.setFixedSize(28, 28)
         button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.setIconSize(QSize(16, 16))
-        button.setIcon(QIcon(svg_pixmap(ICONS[icon_key])))
+        button.setIcon(QIcon(svg_pixmap(ICONS[icon])))
+        button.clicked.connect(lambda _=False: command())
         return button
 
     def _build_tray(self):
-        self.tray = QSystemTrayIcon(self)
-        self.tray.setIcon(QIcon(tray_pixmap(self._accent)))
+        self._menu = QMenu()
+        self._menu.setStyleSheet(MENU_QSS)
+        self._menu.addAction("Настройки").triggered.connect(
+            lambda _=False: self.open_settings())
+        self._menu.addAction("Сбросить позицию").triggered.connect(
+            lambda _=False: self.reset_position())
+        self._menu.addSeparator()
+        self._menu.addAction("Выход").triggered.connect(
+            lambda _=False: self.quit_app())
+
+        self.tray = QSystemTrayIcon(QIcon(tray_pixmap(self.settings["accent"])), self)
         self.tray.setToolTip("Music Bar")
-
-        menu = QMenu()
-        menu.setStyleSheet(MENU_QSS)
-        action_settings = menu.addAction("Настройки")
-        action_settings.triggered.connect(lambda _=False: self.open_settings())
-        action_reset = menu.addAction("Сбросить позицию")
-        action_reset.triggered.connect(lambda _=False: self.reset_position())
-        menu.addSeparator()
-        action_quit = menu.addAction("Выход")
-        action_quit.triggered.connect(lambda _=False: self.quit_app())
-
-        self._tray_menu = menu
-        self.tray.setContextMenu(menu)
+        self.tray.setContextMenu(self._menu)
         self.tray.show()
 
-    # ------------------------------------------------------- Внешний вид
-    def _button_qss(self):
-        accent = self._accent
-        return f"""
-            QPushButton {{
-                background-color: transparent;
-                border: none;
-                border-radius: 5px;
-            }}
-            QPushButton:hover {{
-                background-color: rgba({accent.red()}, {accent.green()}, {accent.blue()}, 46);
-            }}
-            QPushButton:pressed {{
-                background-color: rgba({accent.red()}, {accent.green()}, {accent.blue()}, 92);
-            }}
-        """
+    # ----------------------------------------------------------- Настройки
+    def save_config(self):
+        save_config(self.settings, self._position)
+
+    def apply_settings(self, values, save=True):
+        old_height = self.settings["height"]
+        self.settings = normalize_settings({**self.settings, **values})
+        self._apply_visual_settings(old_height)
+        if self.card.isVisible():
+            self.card.reposition()
+        if save:
+            self.save_config()
+        if self._settings_dialog:
+            self._settings_dialog.sync_from_config()
 
     def _apply_visual_settings(self, old_height=None):
-        settings = self.settings
-        width = int(settings["width"])
-        height = int(settings["height"])
-
-        title_px = int(settings["font_size"])
-        artist_px = max(8, title_px - 3)
-        self.title_label.set_font_px(title_px, bold=True)
-        self.artist_label.set_font_px(artist_px, bold=False)
+        width, height = self.settings["width"], self.settings["height"]
+        title_px = min(self.settings["font_size"], (height - 7) // 2)
+        artist_px = title_px - 2
+        self.title_label.set_font_px(title_px, True)
+        self.artist_label.set_font_px(artist_px, False)
         self.title_label.setFixedHeight(title_px + 4)
         self.artist_label.setFixedHeight(artist_px + 3)
-
-        content_height = max(30, title_px + 4 + artist_px + 3)
-        vertical = max(1, (height - content_height) // 2)
+        vertical = max(1, (height - max(30, title_px + artist_px + 7)) // 2)
         self.root.setContentsMargins(6, vertical, 6, vertical)
 
         if (width, height) != (self.width(), self.height()):
-            new_y = self.y()
-            if old_height is not None and int(old_height) != height:
-                new_y = self.y() + int(old_height) - height   # держим нижний край
+            shift = 0 if old_height is None else old_height - height
+            x, y = self.x(), self.y() + shift  # нижний край остаётся на месте
             self.setFixedSize(width, height)
-            self.move(self.x(), new_y)
+            self.move(x, y)
+            if shift and self._position:
+                self._position = (self._position[0], self._position[1] + shift)
 
-        background = QColor(settings["bg_color"])
-        background.setAlpha(int(round(int(settings["bg_opacity"]) / 100 * 255)))
-        self._bg_color = background
-        self._accent = QColor(settings["accent"])
-        self.heart.set_accent(self._accent)
-
-        stylesheet = self._button_qss()
+        accent = QColor(self.settings["accent"])
+        self._background = QColor(self.settings["bg_color"])
+        self._background.setAlpha(round(self.settings["bg_opacity"] * 2.55))
+        rgb = f"{accent.red()}, {accent.green()}, {accent.blue()}"
+        style = (
+            "QPushButton { background: transparent; border: none; border-radius: 5px; }"
+            f"QPushButton:hover {{ background: rgba({rgb}, 46); }}"
+            f"QPushButton:pressed {{ background: rgba({rgb}, 92); }}"
+        )
         for button in (self.btn_prev, self.btn_play, self.btn_next):
-            button.setStyleSheet(stylesheet)
-
-        if self.tray is not None:
-            self.tray.setIcon(QIcon(tray_pixmap(self._accent)))
+            button.setStyleSheet(style)
+        self.heart.set_accent(accent)
+        self.card.set_accent(accent.name())
+        self.tray.setIcon(QIcon(tray_pixmap(accent)))
         self.update()
+
+    def set_token(self, token):
+        self.apply_settings({"ym_token": token})
+        self.heart.set_liked(False)
+        if self.settings["ym_token"]:
+            self.ym.verify(self.settings["ym_token"])
+            self._check_timer.start()
+
+    def open_settings(self, warning=""):
+        if self._settings_dialog is None:
+            self._settings_dialog = SettingsDialog(self)
+        dialog = self._settings_dialog
+        self.card.hide()
+        dialog.sync_from_config()
+        dialog.set_warning(warning)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        focus_window(int(dialog.winId()))
+        if warning:
+            dialog.token_edit.setFocus()
+
+    def _on_auth_status(self, ok, text):
+        if self._settings_dialog:
+            self._settings_dialog.set_status(ok, text)
+            if ok:
+                self._settings_dialog.set_warning("")
+
+    # --------------------------------------------------------------- Трек
+    def _track_key(self):
+        if self._track is None:
+            return None
+        return self._track["title"], self._track["artist"]
+
+    def _on_track(self, data):
+        old_key = self._track_key()
+        self._track = data
+        for button in self.buttons:
+            button.setEnabled(data is not None)
+
+        if data is None:
+            self._check_timer.stop()
+            self.card.hide()
+            self.title_label.set_color(QColor(255, 255, 255, 110))
+            self.title_label.setText("Нет активного трека")
+            self.artist_label.setText("")
+            self.cover.setPixmap(cover_pixmap(None, 30, 5, self.devicePixelRatioF()))
+            self.btn_play.setIcon(QIcon(svg_pixmap(ICONS["play"])))
+            self.heart.set_liked(False)
+            return
+
+        title = data["title"] or "Неизвестный трек"
+        self.title_label.set_color("#FFFFFF")
+        self.title_label.setText(title)
+        self.artist_label.setText(data["artist"])
+        self.cover.setPixmap(
+            cover_pixmap(data["thumb"], 30, 5, self.devicePixelRatioF()))
+        self.btn_play.setIcon(
+            QIcon(svg_pixmap(ICONS["pause" if data["playing"] else "play"])))
+        self.card.set_content(title, data["artist"], data["thumb"])
+
+        if self._track_key() != old_key:
+            self.heart.set_liked(False)
+            self._check_timer.start()
+
+    def _on_timeline(self, position, duration):
+        self._timeline = (position, duration)
+        if self.card.isVisible():
+            self.card.set_timeline(position, duration)
+
+    def _toggle_card(self):
+        if self.card.isVisible():
+            self.card.hide()
+        elif self._track is not None:
+            self.card.set_timeline(*self._timeline)
+            self.card.open()
+
+    # --------------------------------------------------------------- Лайк
+    def _current_track(self):
+        return Track(self._track["title"], self._track["artist"], self._timeline[1])
+
+    def _check_like(self):
+        token = self.settings["ym_token"]
+        if token and self._track and self._track["title"]:
+            self.ym.check(token, self._current_track())
+
+    def _on_like(self):
+        if not self._track or not self._track["title"]:
+            return
+        token = self.settings["ym_token"]
+        if not token:
+            self.open_settings(
+                "⚠ Чтобы ставить лайки, укажите токен Яндекс Музыки.")
+            return
+        liked = not self.heart.is_liked()
+        self.heart.set_liked(liked)
+        self.heart.bounce()
+        self._pending_likes += 1
+        self.ym.set_liked(token, self._current_track(), liked)
+
+    def _on_like_result(self, key, liked, kind, error):
+        if kind == "set":
+            self._pending_likes = max(0, self._pending_likes - 1)
+            if error:
+                self.notify(error)
+        elif error:
+            return
+        if not self._pending_likes and key == self._track_key():
+            self.heart.set_liked(liked)
+
+    def notify(self, message):
+        self.tray.showMessage(
+            "Music Bar", message, QSystemTrayIcon.MessageIcon.Warning, 3500)
+
+    # ----------------------------------------------- Позиция и поверх окон
+    def _target_position(self):
+        if self._position:
+            center = QPoint(self._position[0] + self.width() // 2,
+                            self._position[1] + self.height() // 2)
+            if QGuiApplication.screenAt(center) is not None:
+                return self._position
+        # Сохранённая позиция не стирается: монитор может вернуться
+        return default_position(self.width(), self.height())
+
+    def reset_position(self):
+        self._position = None
+        self.move(*self._target_position())
+        self.save_config()
+
+    def _keep_on_top(self):
+        hwnd = int(self.winId())
+        if is_fullscreen_over(hwnd):
+            if not self._fullscreen_hidden:
+                self._fullscreen_hidden = True
+                self.card.hide()
+                self.hide()
+            return
+        if self._fullscreen_hidden:
+            self._fullscreen_hidden = False
+            self.show()
+        if self._drag_offset is None:
+            target = self._target_position()
+            if (self.x(), self.y()) != target:
+                self.move(*target)
+        set_topmost(hwnd)
+
+    def _show_menu(self, position):
+        self.card.hide()
+        self._window_timer.stop()
+        QTimer.singleShot(0, lambda: focus_window(int(self._menu.winId())))
+        try:
+            self._menu.exec(position)
+        finally:
+            if not self._closing:
+                self._window_timer.start()
+
+    # ------------------------------------------------- Мышь: меню и Alt-драг
+    def eventFilter(self, obj, event):
+        kind = event.type()
+
+        if kind == QEvent.Type.ContextMenu:
+            self._show_menu(event.globalPos())
+            return True
+
+        if (kind == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.LeftButton
+                and key_down(win32con.VK_MENU)):
+            cursor = event.globalPosition().toPoint()
+            self._drag_offset = cursor - self.pos()
+            self._resizing = (
+                self.mapFromGlobal(cursor).x() >= self.width() - RESIZE_MARGIN)
+            self._resize_origin = (cursor.x(), self.width())
+            self.card.hide()
+            self.grabMouse()
+            return True
+
+        if kind == QEvent.Type.MouseMove:
+            if self._drag_offset is not None:
+                cursor = event.globalPosition().toPoint()
+                if self._resizing:
+                    start_x, start_width = self._resize_origin
+                    self.apply_settings(
+                        {"width": start_width + cursor.x() - start_x}, save=False)
+                else:
+                    self.move(cursor - self._drag_offset)
+                return True
+            if obj is self:
+                edge = (key_down(win32con.VK_MENU)
+                        and event.position().x() >= self.width() - RESIZE_MARGIN)
+                self.setCursor(Qt.CursorShape.SizeHorCursor if edge
+                               else Qt.CursorShape.ArrowCursor)
+
+        if (kind == QEvent.Type.MouseButtonRelease
+                and self._drag_offset is not None
+                and event.button() == Qt.MouseButton.LeftButton):
+            self._drag_offset = None
+            self._resizing = False
+            self.releaseMouse()
+            self._position = (self.x(), self.y())
+            self.save_config()
+            return True
+
+        return False
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = QPainterPath()
-        path.addRoundedRect(rect, BORDER_RADIUS, BORDER_RADIUS)
-        painter.fillPath(path, self._bg_color)
+        path.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        painter.fillPath(path, self._background)
         painter.setPen(QPen(QColor(255, 255, 255, 20), 1))
         painter.drawPath(path)
         painter.end()
 
-    def apply_settings(self, values, save=True):
-        old_height = self.settings.get("height", DEFAULT_HEIGHT)
-        merged = dict(self.settings)
-        merged.update(values or {})
-        self.settings = normalize_settings(merged)
-        self._apply_visual_settings(old_height)
-        if save:
-            self.save_config()
-        if self._settings_dialog is not None:
-            self._settings_dialog.sync_from_config()
-
-    # ------------------------------------------------------- Позиция
-    @staticmethod
-    def _is_position_valid(x, y):
-        if x is None or y is None:
-            return False
-        point = QPoint(int(x) + 5, int(y) + 5)
-        return any(
-            screen.geometry().contains(point)
-            for screen in QGuiApplication.screens()
-        )
-
-    def _is_on_screen(self):
-        center = self.geometry().center()
-        return any(
-            screen.geometry().contains(center)
-            for screen in QGuiApplication.screens()
-        )
-
-    def save_config(self):
-        return save_config(self.settings, self.x(), self.y())
-
-    def reset_position(self):
-        self.move(*default_position(self.width(), self.height()))
-        self.save_config()
-
-    def _enforce_topmost(self):
-        if not self.isVisible():
-            return
-        if not self._is_on_screen():
-            self.move(*default_position(self.width(), self.height()))
-            self.save_config()
-        self.raise_()
-        try:
-            _user32.SetWindowPos(
-                ctypes.c_void_p(int(self.winId())),
-                ctypes.c_void_p(-1),          # HWND_TOPMOST
-                0, 0, 0, 0,
-                win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
-            )
-        except Exception:
-            pass
-
-    # ------------------------------------------- Alt-перетаскивание
-    def eventFilter(self, obj, event):
-        if not isinstance(obj, QWidget):
-            return False
-        if obj is not self and not self.isAncestorOf(obj):
-            return False
-
-        event_type = event.type()
-        if event_type == QEvent.Type.MouseButtonPress:
-            if self._begin_drag(event):
-                return True
-        elif event_type == QEvent.Type.MouseMove:
-            if self._drag_offset is not None:
-                self._update_drag(event)
-                return True
-            self._update_resize_cursor(event)
-        elif event_type == QEvent.Type.MouseButtonRelease:
-            if self._drag_offset is not None and (
-                event.button() == Qt.MouseButton.LeftButton
-            ):
-                self._end_drag()
-                return True
-        elif event_type == QEvent.Type.ContextMenu:
-            self._show_context_menu(event.globalPos())
-            return True
-        return False
-
-    def _begin_drag(self, event):
-        if event.button() != Qt.MouseButton.LeftButton:
-            return False
-        if not (
-            QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.AltModifier
-        ):
-            return False
-
-        global_pos = event.globalPosition().toPoint()
-        local_pos = self.mapFromGlobal(global_pos)
-
-        self._drag_offset = global_pos - self.frameGeometry().topLeft()
-        self._resizing = local_pos.x() >= self.width() - RESIZE_MARGIN
-        self._resize_start_x = global_pos.x()
-        self._resize_start_w = self.width()
-        try:
-            self.grabMouse()
-        except Exception:
-            pass
-        return True
-
-    def _update_drag(self, event):
-        global_pos = event.globalPosition().toPoint()
-        if self._resizing:
-            new_width = self._resize_start_w + (global_pos.x() - self._resize_start_x)
-            new_width = max(WIDTH_RANGE[0], min(WIDTH_RANGE[1], new_width))
-            if new_width != self.width():
-                self.apply_settings({"width": new_width}, save=False)
-        else:
-            self.move(global_pos - self._drag_offset)
-
-    def _end_drag(self):
-        self._drag_offset = None
-        self._resizing = False
-        try:
-            self.releaseMouse()
-        except Exception:
-            pass
-        self.save_config()
-
-    def _update_resize_cursor(self, event):
-        if event.buttons() != Qt.MouseButton.NoButton:
-            return
-        alt = bool(
-            QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.AltModifier
-        )
-        near_edge = alt and (
-            self.mapFromGlobal(event.globalPosition().toPoint()).x()
-            >= self.width() - RESIZE_MARGIN
-        )
-        shape = (
-            Qt.CursorShape.SizeHorCursor if near_edge else Qt.CursorShape.ArrowCursor
-        )
-        if shape != self._cursor_shape:
-            self._cursor_shape = shape
-            self.setCursor(shape)
-
-    # ------------------------------------------------- Контекстное меню
-    def _show_context_menu(self, global_pos):
-        menu = QMenu()
-        menu.setStyleSheet(MENU_QSS)
-        action_settings = menu.addAction("Настройки")
-        action_reset = menu.addAction("Сбросить позицию")
-        menu.addSeparator()
-        action_quit = menu.addAction("Выход")
-
-        self._top_timer.stop()
-        try:
-            chosen = menu.exec(global_pos)
-        finally:
-            self._top_timer.start(400)
-        menu.deleteLater()
-
-        if chosen is None:
-            return
-        if chosen is action_settings:
-            self.open_settings()
-        elif chosen is action_reset:
-            self.reset_position()
-        elif chosen is action_quit:
-            self.quit_app()
-
-    def open_settings(self):
-        if self._settings_dialog is None:
-            self._settings_dialog = SettingsDialog(self)
-        self._settings_dialog.sync_from_config()
-        self._settings_dialog.show()
-        self._settings_dialog.raise_()
-        self._settings_dialog.activateWindow()
-
-    # ------------------------------------------------------ SMTC → GUI
-    def _on_media_update(self, data):
-        if not isinstance(data, dict) or data.get("status") == "none":
-            self._track_key = None
-            self.title_label.setText("Нет активного трека")
-            self.title_label.set_color(QColor(255, 255, 255, 110))
-            self.artist_label.setText("")
-            self.cover.setPixmap(placeholder_cover())
-            self._set_play_icon(False)
-            self.heart.set_liked(False)
-            for button in (self.btn_prev, self.btn_play, self.btn_next, self.heart):
-                button.setEnabled(False)
-            return
-
-        for button in (self.btn_prev, self.btn_play, self.btn_next, self.heart):
-            button.setEnabled(True)
-
-        title = data.get("title") or "Неизвестный трек"
-        artist = data.get("artist") or ""
-        track_key = (title, artist)
-        if track_key != self._track_key:
-            self._track_key = track_key
-            self.heart.set_liked(False)
-
-        self.title_label.set_color(QColor("#FFFFFF"))
-        self.title_label.setText(title)
-        self.artist_label.setText(artist)
-
-        thumbnail = data.get("thumb")
-        pixmap = QPixmap()
-        if thumbnail and pixmap.loadFromData(thumbnail):
-            self.cover.setPixmap(rounded_pixmap(pixmap))
-        else:
-            self.cover.setPixmap(placeholder_cover())
-
-        self._set_play_icon(data.get("status") == "playing")
-
-    def _set_play_icon(self, playing):
-        if playing == self._playing:
-            return
-        self._playing = playing
-        self.btn_play.setIcon(QIcon(svg_pixmap(ICONS["pause" if playing else "play"])))
-
-    # ------------------------------------------------------------ Лайк
-    def _on_like(self):
-        new_state = not self.heart.is_liked() if HEART_TOGGLES else True
-        self.heart.set_liked(new_state)
-        self.heart.bounce()
-        threading.Thread(target=self._like_thread, daemon=True).start()
-
-    def _like_thread(self):
-        ok, message = send_like_to_yandex_music()
-        if not ok:
-            self.like_failed.emit(message)
-
-    def _on_like_failed(self, message):
-        if HEART_TOGGLES:
-            self.heart.set_liked(not self.heart.is_liked())
-        else:
-            self.heart.set_liked(False)
-        self.tray.showMessage(
-            "Music Bar", message, QSystemTrayIcon.MessageIcon.Warning, 3500
-        )
-
-    # ------------------------------------------------------------ Выход
+    # -------------------------------------------------------------- Выход
     def quit_app(self):
         if self._closing:
             return
         self._closing = True
-        self._top_timer.stop()
-
-        application = QApplication.instance()
-        if application is not None:
-            try:
-                application.removeEventFilter(self)
-            except Exception:
-                pass
-
+        self._window_timer.stop()
+        self._check_timer.stop()
+        self.card.hide()
         self.worker.stop()
-        self.worker.wait(3000)
-
-        try:
-            self.tray.hide()
-        except Exception:
-            pass
+        if not self.worker.wait(3000):
+            self.worker.terminate()
+        self.tray.hide()
         QApplication.quit()
 
     def closeEvent(self, event):
@@ -1478,18 +1568,14 @@ class MusicBar(QWidget):
 
 
 def main():
-    if sys.platform != "win32":
-        print("Music Bar работает только в Windows 10/11.")
-        return
-
-    application = QApplication(sys.argv)
-    application.setApplicationName("Music Bar")
-    application.setQuitOnLastWindowClosed(False)
-    application.setWindowIcon(QIcon(tray_pixmap(QColor(DEFAULT_ACCENT))))
-
+    app = QApplication(sys.argv)
+    app.setApplicationName("Music Bar")
+    app.setQuitOnLastWindowClosed(False)
     bar = MusicBar()
     bar.show()
-    sys.exit(application.exec())
+    if not WINRT_AVAILABLE:
+        bar.notify("Не установлены пакеты winrt: трек не определяется")
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
