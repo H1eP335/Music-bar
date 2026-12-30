@@ -17,6 +17,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 from collections import namedtuple
 from ctypes import wintypes
 from datetime import datetime, timezone
@@ -94,10 +95,6 @@ CARD_WIDTH = 320
 CARD_TEXT_WIDTH = CARD_WIDTH - 14 * 2 - 96 - 12
 CARD_GAP = 8
 TICKS_PER_SECOND = 10_000_000
-
-# True:  лайкать только трек, совпавший по названию и артисту.
-# False: если совпадения нет, брать первый результат поиска.
-STRICT_MATCH = True
 
 TOKEN_HELP_URL = "https://github.com/MarshalX/yandex-music-api/discussions/513"
 
@@ -530,46 +527,37 @@ class ServiceError(Exception):
     pass
 
 
-def normalize(text):
-    text = str(text or "").casefold().replace("ё", "е")
-    return " ".join(re.findall(r"\w+", text))
+def name_tokens(text):
+    """Слова в нижнем регистре без учёта (feat. ...) и регистра."""
+    text = str(text or "").lower().replace("ё", "е")
+    text = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text)
+    return {word for word in re.findall(r"\w+", text) if len(word) >= 2}
 
 
-def core_title(text):
-    return normalize(re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(text or "")))
-
-
-def contains_words(haystack, needle):
-    return bool(needle) and f" {needle} " in f" {haystack} "
+def partial_match(left, right):
+    """Хотя бы одно слово (или его часть) совпадает."""
+    first = name_tokens(left)
+    second = name_tokens(right)
+    if not first or not second:
+        return False
+    if first & second:
+        return True
+    return any(
+        len(a) >= 3 and len(b) >= 3 and (a in b or b in a)
+        for a in first for b in second
+    )
 
 
 def pick_track(results, track):
-    """Лучшее совпадение: название + артист, затем близость длительности."""
-    want_full = normalize(track.title)
-    want_core = core_title(track.title)
-    want_artist = normalize(track.artist)
-    matches = []
-
-    for index, item in enumerate(results[:10]):
-        full = normalize(f"{item.title} {item.version or ''}")
-        names = [normalize(artist.name) for artist in (item.artists or [])]
-        title_ok = (want_full in (normalize(item.title), full)
-                    or (want_core and want_core == core_title(item.title)))
-        artist_ok = not want_artist or any(
-            contains_words(want_artist, name) or contains_words(name, want_artist)
-            for name in names
-        )
-        if title_ok and artist_ok:
-            gap = 0
-            if item.duration_ms and track.duration:
-                gap = abs(item.duration_ms / 1000 - track.duration)
-            matches.append((gap > 3, full != want_full, index, item))
-
-    if matches:
-        return min(matches, key=lambda match: match[:3])[3]
-    if STRICT_MATCH or not results:
-        return None
-    return results[0]
+    """Первый трек, у которого частично совпало название или артист."""
+    for item in results:
+        item_title = item.title or ""
+        item_artists = ", ".join(
+            artist.name for artist in (item.artists or []) if artist.name)
+        if (partial_match(track.title, item_title)
+                or partial_match(track.artist, item_artists)):
+            return item
+    return results[0] if results else None
 
 
 class YandexMusicService(QObject):
@@ -602,16 +590,21 @@ class YandexMusicService(QObject):
     def _resolve(self, client, track):
         key = (track.title, track.artist)
         if key not in self._ids:
-            query = f"{track.artist} {track.title}".strip()
-            search = client.search(query, type_="track")
-            results = search.tracks.results if search and search.tracks else []
-            item = pick_track(list(results or []), track)
+            results = []
+            queries = (f"{track.title} {track.artist}".strip(), track.title)
+            for query in queries:
+                if not query:
+                    continue
+                res = client.search(query, type_="track")
+                results = list(res.tracks.results or []) if res and res.tracks else []
+                if results:
+                    break
+            item = pick_track(results, track)
             if item is None:
                 raise ServiceError("Трек не найден в Яндекс Музыке")
-            track_id = str(item.id)
-            if item.albums:
-                track_id += f":{item.albums[0].id}"
-            self._ids[key] = track_id
+            track_key = (f"{item.id}:{item.albums[0].id}" if item.albums
+                         else str(item.id))
+            self._ids[key] = track_key
         return self._ids[key]
 
     def _describe(self, error):
@@ -620,12 +613,20 @@ class YandexMusicService(QObject):
         if isinstance(error, ImportError):
             return "Не установлен пакет yandex-music"
         name = type(error).__name__
+        text = str(error).strip()
         if name == "UnauthorizedError":
             self._client = None
-            return "Токен Яндекс Музыки не принят"
+            return "Токен Яндекс Музыки не принят" + (f": {text}" if text else "")
         if name in ("NetworkError", "TimedOutError"):
-            return "Нет связи с Яндекс Музыкой"
-        return f"Ошибка Яндекс Музыки: {name}"
+            return "Нет связи с Яндекс Музыкой" + (f": {text}" if text else "")
+        return f"Ошибка Яндекс Музыки: {name}" + (f": {text}" if text else "")
+
+    def _log(self, error):
+        print(f"[Яндекс Музыка] {self._describe(error)}", file=sys.stderr, flush=True)
+        try:
+            traceback.print_exception(type(error), error, error.__traceback__)
+        except Exception:
+            pass
 
     def verify(self, token):
         def job():
@@ -637,6 +638,7 @@ class YandexMusicService(QObject):
                 name = account.display_name or account.login
                 self.auth_status.emit(True, f"✓ Подключено: {name}")
             except Exception as error:
+                self._log(error)
                 self.auth_status.emit(False, self._describe(error))
 
         self._jobs.put(job)
@@ -647,11 +649,19 @@ class YandexMusicService(QObject):
             try:
                 client = self._connect(token)
                 track_id = self._resolve(client, track)
-                likes = client.users_likes_tracks()
-                liked_ids = {str(t.id) for t in (likes.tracks if likes else [])}
+                likes = client.users_likes_tracks() or []
+                if hasattr(likes, "tracks"):
+                    likes = likes.tracks or []
+                liked_ids = set()
+                for item in likes:
+                    for attr in ("track_id", "id"):
+                        value = getattr(item, attr, None)
+                        if value is not None:
+                            liked_ids.add(str(value))
                 liked = track_id.split(":")[0] in liked_ids
                 self.like_result.emit(key, liked, "check", "")
             except Exception as error:
+                self._log(error)
                 self.like_result.emit(key, False, "check", self._describe(error))
 
         self._jobs.put(job)
@@ -661,13 +671,15 @@ class YandexMusicService(QObject):
             key = (track.title, track.artist)
             try:
                 client = self._connect(token)
-                track_id = self._resolve(client, track)
+                track_key = self._resolve(client, track)
                 action = (client.users_likes_tracks_add if liked
                           else client.users_likes_tracks_remove)
-                if not action(track_id):
+                result = action(track_key)
+                if result is False:
                     raise ServiceError("Яндекс Музыка не приняла изменение")
                 self.like_result.emit(key, liked, "set", "")
             except Exception as error:
+                self._log(error)
                 self.like_result.emit(key, not liked, "set", self._describe(error))
 
         self._jobs.put(job)
@@ -1338,6 +1350,7 @@ class MusicBar(QWidget):
     def set_token(self, token):
         self.apply_settings({"ym_token": token})
         self.heart.set_liked(False)
+        self.heart.setToolTip("")
         if self.settings["ym_token"]:
             self.ym.verify(self.settings["ym_token"])
             self._check_timer.start()
@@ -1383,6 +1396,7 @@ class MusicBar(QWidget):
             self.cover.setPixmap(cover_pixmap(None, 30, 5, self.devicePixelRatioF()))
             self.btn_play.setIcon(QIcon(svg_pixmap(ICONS["play"])))
             self.heart.set_liked(False)
+            self.heart.setToolTip("")
             return
 
         title = data["title"] or "Неизвестный трек"
@@ -1397,6 +1411,7 @@ class MusicBar(QWidget):
 
         if self._track_key() != old_key:
             self.heart.set_liked(False)
+            self.heart.setToolTip("")
             self._check_timer.start()
 
     def _on_timeline(self, position, duration):
@@ -1431,16 +1446,20 @@ class MusicBar(QWidget):
         liked = not self.heart.is_liked()
         self.heart.set_liked(liked)
         self.heart.bounce()
+        self.heart.setToolTip("Ставлю лайк…" if liked else "Убираю лайк…")
         self._pending_likes += 1
         self.ym.set_liked(token, self._current_track(), liked)
 
     def _on_like_result(self, key, liked, kind, error):
         if kind == "set":
             self._pending_likes = max(0, self._pending_likes - 1)
-            if error:
-                self.notify(error)
-        elif error:
-            return
+        if error:
+            if key == self._track_key():
+                self.heart.setToolTip(error)
+                if kind == "set":
+                    self.notify(error)
+        elif key == self._track_key() and kind == "set":
+            self.heart.setToolTip("Лайк поставлен" if liked else "Лайк убран")
         if not self._pending_likes and key == self._track_key():
             self.heart.set_liked(liked)
 
