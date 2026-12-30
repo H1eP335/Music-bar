@@ -4,3 +4,5 @@ pyautogui
 winrt-Windows.Media.Control
 winrt-Windows.Storage.Streams
 winrt-Windows.Foundation
+yandex-music
+requests
