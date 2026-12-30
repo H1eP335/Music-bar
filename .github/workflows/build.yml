@@ -2,16 +2,21 @@ name: Build MusicBar.exe
 
 on:
   push:
-    branches:
-      - main
+    tags:
+      - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Тег релиза (например, v1.2.0)"
+        required: true
+        default: "v1.2.0"
 
 permissions:
   contents: write
 
 concurrency:
-  group: musicbar-release
-  cancel-in-progress: true
+  group: "musicbar-release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -39,19 +44,37 @@ jobs:
           if (-not (Test-Path "dist/MusicBar.exe")) { throw "dist/MusicBar.exe was not built" }
           Get-Item "dist/MusicBar.exe" | Select-Object FullName, Length
 
-      - name: Create release v1.1.0 and attach MusicBar.exe
+      - name: Prepare release notes
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          if ($tag -eq "v1.2.0") {
+            "RELEASE_NAME=MusicBar v1.2.0 — Анимации и закрепление" >> $env:GITHUB_ENV
+            $notes = @"
+## MusicBar v1.2.0 — Анимации и закрепление
+
+Новое в версии:
+
+- **Мгновенный Play/Pause:** клик по кнопке ⏯ сразу переключает иконку ▶/⏸ (optimistic UI) с блокировкой отката на 1,2 секунды; опрос SMTC ускорен до 200 мс, добавлена подписка на `playback_info_changed`, поэтому пауза с клавиатуры или из окна Яндекс Музыки срабатывает моментально.
+- **Независимое сердечко:** лайкнутый трек всегда отображается ярко-красным залитым сердцем `#FF3B5C`, нелайкнутый — белым полупрозрачным контуром `rgba(255, 255, 255, 0.7)`, независимо от акцентного цвета в настройках.
+- **Плавные микро-анимации:** мягкая подсветка при наведении и сжатие/отскок при клике у кнопок ⏮ ⏯ ⏭ ♥, pop-пульсация сердечка при лайке, плавное появление карточки трека с выездом снизу вверх и opacity 0→1 за 180 мс (OutCubic), crossfade обложки за 200 мс при смене песни.
+- **Режим «Закрепить на панели задач»:** новый параметр `locked` в `config.json` (по умолчанию `true`), чекбокс в настройках и быстрый переключатель в контекстном меню. В закреплённом режиме виджет нельзя случайно перетащить или растянуть (даже с Alt), а по вертикали он автоматически центрируется по панели задач Windows (`Shell_TrayWnd`). При снятии галочки виджет снова свободно двигается и меняет ширину.
+- **Всплывающая карточка трека:** клик по обложке открывает карточку с обложкой 96×96, полным названием и артистом, интерактивным таймлайном и перемоткой через Windows SMTC; закрывается повторным кликом или потерей фокуса.
+- **Лайки Яндекс Музыки:** поиск трека с fallback, частичное совпадение названия/артиста, идентификатор с альбомом и понятные ошибки в подсказке кнопки ♥.
+"@
+            $notes | Out-File -FilePath release_body.md -Encoding utf8
+          } else {
+            "RELEASE_NAME=MusicBar $tag" >> $env:GITHUB_ENV
+            "Сборка MusicBar $tag." | Out-File -FilePath release_body.md -Encoding utf8
+          }
+
+      - name: Publish release and attach MusicBar.exe
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.0
-          name: "MusicBar v1.1.0 (Windows 11)"
-          body: |
-            MusicBar v1.1.0 для Windows 11 (без консольного окна).
-
-            Новое в версии:
-            - настройки хранятся в %APPDATA%\MusicBar\config.json;
-            - автоскрытие виджета в полноэкранном режиме (F11, игры);
-            - всплывающая карточка трека по клику на обложку (таймлайн и перемотка);
-            - лайки через API Яндекс Музыки (токен задаётся в настройках).
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_NAME }}
+          body_path: release_body.md
           files: dist/MusicBar.exe
           draft: false
           prerelease: false
