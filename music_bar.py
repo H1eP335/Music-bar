@@ -1679,14 +1679,14 @@ class MusicBar(QWidget):
         for button in (self.btn_prev, self.btn_play, self.btn_next):
             button.set_hover_color(accent)
         self.card.set_accent(accent.name())
+        self.tray.setIcon(QIcon(tray_pixmap(accent)))
+        self.update()
 
     def _snap_locked(self):
         target = self._target_position()
         if (self.x(), self.y()) != target:
             self.move(*target)
         self._position = target
-        self.tray.setIcon(QIcon(tray_pixmap(accent)))
-        self.update()
 
     def set_token(self, token):
         self.apply_settings({"ym_token": token})
