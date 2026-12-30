@@ -100,7 +100,7 @@ CARD_SLIDE_OFFSET = 18
 CARD_ANIM_MS = 180
 COVER_FADE_MS = 200
 TICKS_PER_SECOND = 10_000_000
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 TOKEN_HELP_URL = "https://github.com/MarshalX/yandex-music-api/discussions/513"
 
@@ -350,28 +350,6 @@ def focus_window(hwnd):
 def monitor_rect(hwnd):
     monitor = win32api.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
     return tuple(win32api.GetMonitorInfo(monitor)["Monitor"])
-
-
-def taskbar_rect():
-    """Прямоугольник панели задач Windows (Shell_TrayWnd)."""
-    try:
-        hwnd = win32gui.FindWindow("Shell_TrayWnd", None)
-        if hwnd and win32gui.IsWindowVisible(hwnd):
-            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-            if right > left and bottom - top > 8:
-                return left, top, right, bottom
-    except Exception:
-        pass
-    return None
-
-
-def taskbar_center_y(height):
-    """Y-координата для вертикального центрирования виджета на панели задач."""
-    rect = taskbar_rect()
-    if rect is None:
-        return None
-    _, top, _, bottom = rect
-    return top + (bottom - top - height) // 2
 
 
 def is_fullscreen_over(widget_hwnd):
@@ -1549,11 +1527,12 @@ class MusicBar(QWidget):
 
         self._build_ui()
         self._build_tray()
+        saved_position = self._position
         self._apply_visual_settings()
-        target = self._target_position()
+        self._position = saved_position
+        target = self._startup_target()
         self.move(*target)
-        if self.settings["locked"]:
-            self._position = target
+        self._position = target
         self.save_config()
 
         self.worker.track_changed.connect(self._on_track)
@@ -1853,19 +1832,51 @@ class MusicBar(QWidget):
             "Music Bar", message, QSystemTrayIcon.MessageIcon.Warning, 3500)
 
     # ----------------------------------------------- Позиция и поверх окон
+    def _taskbar_metrics(self):
+        """Геометрия основного экрана и центр панели задач в логических px Qt."""
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return None, 0
+        full_geo = screen.geometry()
+        avail_geo = screen.availableGeometry()
+        tb_height = full_geo.height() - avail_geo.height()
+        if tb_height <= 0:
+            tb_height = 48
+        target_y = full_geo.bottom() - tb_height + (tb_height - self.height()) // 2
+        return full_geo, target_y
+
+    def _startup_target(self):
+        """Проверяет сохранённую позицию при старте и не даёт окну уйти за экран."""
+        saved = self._position
+        full_geo, target_y = self._taskbar_metrics()
+        if saved is None:
+            if self.settings["locked"]:
+                return 175, target_y
+            return default_position(self.width(), self.height())
+        if full_geo is None:
+            if self.settings["locked"]:
+                return 175, target_y
+            return default_position(self.width(), self.height())
+        x, y = saved
+        inside = (
+            x >= full_geo.left() and y >= full_geo.top()
+            and x + self.width() <= full_geo.right() + 1
+            and y + self.height() <= full_geo.bottom() + 1
+        )
+        if not inside:
+            return 175, target_y
+        if self.settings["locked"]:
+            x = max(0, min(x, full_geo.width() - self.width()))
+            return x, target_y
+        return x, y
+
     def _target_position(self):
         if self.settings["locked"]:
-            if self._position:
-                x, fallback_y = self._position
-            else:
-                x, fallback_y = default_position(self.width(), self.height())
-            y = taskbar_center_y(self.height())
-            if y is None:
-                y = fallback_y
-            center = QPoint(x + self.width() // 2, y + self.height() // 2)
-            if QGuiApplication.screenAt(center) is None:
-                x = default_position(self.width(), self.height())[0]
-            return x, y
+            full_geo, target_y = self._taskbar_metrics()
+            if full_geo is None:
+                return self.x(), self.y()
+            x = max(0, min(self.x(), full_geo.width() - self.width()))
+            return x, target_y
         if self._position:
             center = QPoint(self._position[0] + self.width() // 2,
                             self._position[1] + self.height() // 2)
@@ -1876,10 +1887,16 @@ class MusicBar(QWidget):
 
     def reset_position(self):
         self._position = None
-        target = self._target_position()
-        self.move(*target)
         if self.settings["locked"]:
-            self._position = target
+            full_geo, target_y = self._taskbar_metrics()
+            x = 175
+            if full_geo is not None:
+                x = max(0, min(x, full_geo.width() - self.width()))
+            target = (x, target_y)
+        else:
+            target = default_position(self.width(), self.height())
+        self._position = target
+        self.move(*target)
         self.save_config()
 
     def _keep_on_top(self):
